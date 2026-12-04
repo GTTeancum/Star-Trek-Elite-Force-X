@@ -139,20 +139,57 @@ int s_TempAllocPoint = 0;
 
 void *TempAlloc( unsigned long size )
 {
-	if( s_TempAllocPoint + size > TEMP_ALLOC_POOL_SIZE )
+	// Refuse before touching the pool; never hand out a block that would end
+	// past the sandbox. (The point is always 32-byte aligned and in bounds.)
+	if( s_TempAllocPoint < 0 || s_TempAllocPoint > TEMP_ALLOC_POOL_SIZE ||
+		size > (unsigned long)(TEMP_ALLOC_POOL_SIZE - s_TempAllocPoint) )
 	{
-		Com_Printf( "WARNING: TempAlloc pool full!\n" );
+		Com_Printf( "WARNING: TempAlloc pool full! used=%d request=%lu capacity=%d\n",
+			s_TempAllocPoint, size, TEMP_ALLOC_POOL_SIZE );
 		return NULL;
 	}
 
 	void *retVal = &s_TempAllocPool[s_TempAllocPoint];
-	s_TempAllocPoint = (s_TempAllocPoint + size + 31) & ~31;
+	unsigned long next = ((unsigned long)s_TempAllocPoint + size + 31) & ~31UL;
+	if( next > TEMP_ALLOC_POOL_SIZE )
+	{
+		next = TEMP_ALLOC_POOL_SIZE;
+	}
+	s_TempAllocPoint = (int)next;
 	return retVal;
 }
 
 void TempFree( void )
 {
 	s_TempAllocPoint = 0;
+}
+
+// The sandbox is shared by Bink and savegames. A user records the mark before
+// it allocates and later releases exactly what it took, so it never discards
+// memory that another user still owns.
+int TempAllocMark( void )
+{
+	return s_TempAllocPoint;
+}
+
+void TempFreeToMark( int mark )
+{
+	if( mark < 0 || mark > s_TempAllocPoint )
+	{
+		Com_Printf( "WARNING: TempFreeToMark ignored mark=%d used=%d\n", mark, s_TempAllocPoint );
+		return;
+	}
+	s_TempAllocPoint = mark;
+}
+
+int TempAllocUsed( void )
+{
+	return s_TempAllocPoint;
+}
+
+int TempAllocCapacity( void )
+{
+	return TEMP_ALLOC_POOL_SIZE;
 }
 
 qboolean Z_IsFromTempPool(void *pvAddress)
@@ -721,6 +758,92 @@ void Z_GetMemoryStatsForAsset(zmemstats_t *stats, unsigned int assetContext)
 	Z_GetMemoryStatsObserved(stats, (unsigned int)_ReturnAddress(), assetContext);
 }
 #endif
+
+#if defined(_XBOX)
+// Memory breakdown for the console log (issue #6 memory work). Read-only.
+#undef TAGDEF
+#define TAGDEF(blah) #blah
+static const char *s_stefxZoneTagNames[] =
+{
+	#include "../qcommon/tags.h"
+};
+#undef TAGDEF
+#define TAGDEF(blah) TAG_ ## blah
+
+void Z_STEFX_LogTagSizes(const char *label)
+{
+	char msg[256];
+	MEMORYSTATUS phys;
+	zmemstats_t stats;
+	GlobalMemoryStatus(&phys);
+	Z_GetMemoryStats(&stats);
+	_snprintf(msg, sizeof(msg) - 1,
+		"STEFX_MEMLOG: label=%s pool=%u used=%u free=%u largest=%u peak=%u physTotal=%u physAvail=%u\n",
+		label ? label : "-", (unsigned)s_PoolSize, (unsigned)s_Stats.m_SizeAlloc,
+		(unsigned)stats.freeBytes, (unsigned)stats.largestFreeBlock, (unsigned)s_Stats.m_PeakAlloc,
+		(unsigned)phys.dwTotalPhys, (unsigned)phys.dwAvailPhys);
+	msg[sizeof(msg) - 1] = '\0';
+	XBLog_Print(msg);
+	for (int i = 0; i < TAG_COUNT; ++i)
+	{
+		if (!s_Stats.m_CountsPerTag[i]) continue;
+		_snprintf(msg, sizeof(msg) - 1, "STEFX_MEMLOG_TAG: label=%s tag=%s bytes=%d blocks=%d\n",
+			label ? label : "-", s_stefxZoneTagNames[i], s_Stats.m_SizesPerTag[i], s_Stats.m_CountsPerTag[i]);
+		msg[sizeof(msg) - 1] = '\0';
+		XBLog_Print(msg);
+	}
+}
+#endif
+
+#if defined(_XBOX)
+// Physical memory left to the system: the kernel needs it to open files and
+// write saves (issue #6: with every character preloaded, the asset caches took
+// the last pages and file opens failed with ERROR_NO_SYSTEM_RESOURCES).
+// Optional process-heap use by asset caches that can fall back to the zone must
+// leave this much free; this is the only definition of the reserve.
+#define STEFX_SYSTEM_PHYS_RESERVE (1024 * 1024)
+// Heap growth commits whole pages plus segment overhead beyond the request.
+#define STEFX_HEAP_GROWTH_SLACK (64 * 1024)
+static int s_stefxHeapRefusals = 0;
+
+qboolean Z_STEFX_HeapAllowed(int bytes, const char *what)
+{
+	MEMORYSTATUS phys;
+	if (bytes <= 0) return qfalse;
+	GlobalMemoryStatus(&phys);
+	if (phys.dwAvailPhys >= (SIZE_T)bytes + STEFX_HEAP_GROWTH_SLACK + STEFX_SYSTEM_PHYS_RESERVE)
+	{
+		return qtrue;
+	}
+	if (s_stefxHeapRefusals < 64)
+	{
+		char msg[192];
+		_snprintf(msg, sizeof(msg) - 1,
+			"STEFX_PHYS_RESERVE: heap refused what=%s bytes=%d physAvail=%u reserve=%u refusals=%d\n",
+			what ? what : "-", bytes, (unsigned)phys.dwAvailPhys, (unsigned)STEFX_SYSTEM_PHYS_RESERVE,
+			s_stefxHeapRefusals + 1);
+		msg[sizeof(msg) - 1] = '\0';
+		XBLog_Print(msg);
+	}
+	++s_stefxHeapRefusals;
+	return qfalse;
+}
+#endif
+
+// Plain-int summary for callers that do not include qcommon.h (cgame preload).
+void Z_GetFreeSummary(int *freeBytes, int *largestFreeBlock)
+{
+	zmemstats_t stats;
+	Z_GetMemoryStats(&stats);
+	if (freeBytes)
+	{
+		*freeBytes = stats.freeBytes;
+	}
+	if (largestFreeBlock)
+	{
+		*largestFreeBlock = stats.largestFreeBlock;
+	}
+}
 
 qboolean Z_WouldAllocFit(int iSize, memtag_t eTag, int iAlign, int *realSize, int *alignPad, int *largestFreeBlock)
 {

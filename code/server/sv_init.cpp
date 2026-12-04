@@ -955,6 +955,16 @@ void SV_SpawnServer( char *iServer, ForceReload_e eForceReload, qboolean bAllowS
 	// and any configstring changes should be reliably transmitted
 	// to all clients
 	sv.state = SS_GAME;
+#ifdef _XBOX
+	{
+		// The save/movie scratch blocks should be idle once a level is up.
+		// Anything still borrowed here would make the next save fail.
+		extern int TempAllocUsed( void );
+		extern int BonePoolTempPagesLent( void );
+		XBLog_WriteCriticalf( "STEFX_SCRATCH: level-ready map=%s tempUsed=%d bonePagesLent=%d",
+			sv_mapname ? sv_mapname->string : "", TempAllocUsed(), BonePoolTempPagesLent() );
+	}
+#endif
 	
 	// send a heartbeat now so the master will get up to date info
 	svs.nextHeartbeatTime = -9999999;

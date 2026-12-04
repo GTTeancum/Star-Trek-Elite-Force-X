@@ -224,11 +224,14 @@ static cvar_t *Cvar_FindLinear( const char *var_name ) {
 
 static cvar_t *Cvar_FindVar( const char *var_name ) {
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
-	if (var_name && cvar_splitScreen && cvar_splitScreen->integer &&
-		cvar_splitPlayers && cvar_splitPlayers->integer >= 2) {
+	// The name index is maintained for every cvar in every mode (Cvar_Get,
+	// Cvar_Restart_f) and names are unique, so it returns exactly what the
+	// linear walk returns. Game and cgame read cvars by name per entity per
+	// frame; the walk over ~1000 entries cost about 3 ms per server frame.
+	if (var_name) {
 		if (!g_SPXBSplitCvarIndexUsed) {
 			g_SPXBSplitCvarIndexUsed = 1;
-			XBLog_Print("Split-screen cvar lookup index active\n");
+			XBLog_Print("Cvar lookup index active\n");
 		}
 		return Cvar_FindIndexed(var_name);
 	}

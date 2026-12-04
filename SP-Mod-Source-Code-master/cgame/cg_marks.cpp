@@ -16,9 +16,14 @@ extern "C" volatile unsigned int g_SPXBCoopShadowCache[12]={0};
 extern "C" void XBLog_WriteCritical(const char *text);
 static int STEFX_ShadowCacheMode() {
 	int mode=0;
-	if (cg_stefxSplitScreen.integer && cg_stefxSplitScreenPlayers.integer>=2) {
+	// Single player: the exact cache is always on. A shadow is reused only when
+	// its polygon and projection match bit for bit; the world never changes.
+	if (!(cg_stefxSplitScreen.integer && cg_stefxSplitScreenPlayers.integer>=2)) {
+		mode=s_shadowCache.failed ? 0 : 1;
+	}
+	else {
 		if (!s_shadowRegistered) {
-			cgi_Cvar_Register(&s_shadowMode,"cg_efCoopShadowCache","0",0);
+			cgi_Cvar_Register(&s_shadowMode,"cg_efCoopShadowCache","1",0); // exact reuse, on as in single player
 			cgi_Cvar_Register(&s_shadowGameMode,"stefx_splitScreenMode","coop",0);
 			s_shadowRegistered=true;
 		}
@@ -60,6 +65,8 @@ void	CG_InitMarkPolys( void ) {
 #if STEFX_COOP_SHADOW_CACHE
 	// Both CG_PreInit (new world) and CG_RestartLevel call this reset.
 	s_shadowCache.Reset(); s_shadowFrame=-1;
+	extern int g_stefxCgWorldGeneration;
+	++g_stefxCgWorldGeneration; // invalidates the per-character ground cache
 	++g_SPXBCoopShadowCache[11];
 #endif
 

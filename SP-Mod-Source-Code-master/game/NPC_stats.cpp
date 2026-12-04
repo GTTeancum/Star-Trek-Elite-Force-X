@@ -772,7 +772,17 @@ void NPC_Precache ( gentity_t *spawner )
 
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	// Xbox registers the live entity model when it first draws. Loading full
-	// temporary NPC bodies here can exhaust CXBX-R/Xbox resources on large maps.
+	// temporary NPC bodies here can exhaust CXBX-R/Xbox resources on large maps,
+	// so it is done only when the cgame level preload has checked memory and
+	// model/skin table headroom for this character type (issue #6).
+#if !defined(STEFX_SP_HOSTED_MP)
+	extern qboolean CG_STEFX_SpawnerPreloadActive( void );
+	if ( CG_STEFX_SpawnerPreloadActive() )
+	{
+		CG_RegisterClientRenderInfo( &ci, &ri );
+	}
+	else
+#endif
 	{
 		static int s_xboxNPCTempModelSkipLogBudget = 32;
 		if ( s_xboxNPCTempModelSkipLogBudget > 0 )

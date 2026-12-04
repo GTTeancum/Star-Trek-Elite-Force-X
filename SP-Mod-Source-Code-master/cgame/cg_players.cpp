@@ -166,6 +166,67 @@ unsigned int STEFX_RecordModelRegistration(int entity, unsigned int started)
 }
 #endif
 
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+// Issue 6 standing-corpse detector, enabled with stefx_traceDeaths. Observation
+// only: a dead NPC drawn with an animation outside the death/dead-pose range
+// is reported (rate-limited per entity), with a periodic summary proving the
+// check ran. It never changes animation, removal or script state.
+static void STEFX_TraceCorpseDraw( centity_t *cent )
+{
+	static cvar_t *trace = NULL;
+	static int s_uprightBudget = 64;
+	static int s_checked = 0;
+	static int s_upright = 0;
+	static int s_nextSummary = 0;
+	static int s_lastEnt = -1;
+	static int s_lastEntTime = 0;
+	gentity_t *gent = cent->gent;
+
+	if ( !trace )
+	{
+		trace = gi.cvar( "stefx_traceDeaths", "0", 0 );
+	}
+	if ( !trace->integer || !gent || !gent->client || !gent->NPC || cent->currentState.number == 0 )
+	{
+		return;
+	}
+	const playerState_t &ps = gent->client->ps;
+	if ( gent->health > 0 && ps.pm_type != PM_DEAD )
+	{
+		return;
+	}
+	++s_checked;
+	const int serverAnim = ps.legsAnim & ~ANIM_TOGGLEBIT;
+	const int drawnAnim = cent->pe.legs.animationNumber & ~ANIM_TOGGLEBIT;
+	const qboolean disint = ( ps.powerups[PW_DISINT_1] || ps.powerups[PW_DISINT_2] ||
+		ps.powerups[PW_DISINT_3] || ps.powerups[PW_REGEN] ) ? qtrue : qfalse;
+	if ( !disint && ( drawnAnim > BOTH_LYINGDEAD1_FLOP || serverAnim > BOTH_LYINGDEAD1_FLOP ) )
+	{
+		++s_upright;
+		if ( s_uprightBudget > 0 &&
+			( cent->currentState.number != s_lastEnt || cg.time - s_lastEntTime >= 2000 ) )
+		{
+			--s_uprightBudget;
+			s_lastEnt = cent->currentState.number;
+			s_lastEntTime = cg.time;
+			XBLog_WriteCriticalf( "STEFX_CORPSE_UPRIGHT: time=%d ent=%d npc=%.32s health=%d pmType=%d serverAnim=%d drawnAnim=%d drawnFrame=%d first=%d frames=%d respawnTime=%d eFlags=0x%x pos=%d,%d,%d",
+				cg.time, cent->currentState.number, gent->NPC_type ? gent->NPC_type : "-",
+				gent->health, ps.pm_type, serverAnim, drawnAnim, cent->pe.legs.frame,
+				cent->pe.legs.animation ? cent->pe.legs.animation->firstFrame : -1,
+				cent->pe.legs.animation ? cent->pe.legs.animation->numFrames : -1,
+				gent->client->respawnTime, cent->currentState.eFlags,
+				(int)gent->currentOrigin[0], (int)gent->currentOrigin[1], (int)gent->currentOrigin[2] );
+		}
+	}
+	if ( cg.time >= s_nextSummary )
+	{
+		s_nextSummary = cg.time + 30000;
+		XBLog_WriteCriticalf( "STEFX_CORPSE_SUMMARY: time=%d deadDrawsChecked=%d uprightDraws=%d",
+			cg.time, s_checked, s_upright );
+	}
+}
+#endif
+
 void CG_PlayerAnimSounds( animsounds_t *animSounds, int frame, int entNum );
 extern void FX_BorgDeathSparkParticles( vec3_t origin, vec3_t angles, vec3_t vel, vec3_t user );
 extern int PM_GetTurnAnim( gentity_t *gent, int anim );
@@ -2448,6 +2509,35 @@ static bool CG_DistantCoopNPCShadow(centity_t *cent) {
         DistanceSquared(cent->lerpOrigin,cg_entities[p2].lerpOrigin)>nearby;
 }
 #endif
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+// Exact reuse of world-only ground queries. The world model (clip model 0)
+// never changes within a level, so a character standing at bit-for-bit the
+// same origin gets the same shadow trace and liquid tests as last frame.
+// Direct-mapped by entity number; a collision simply recomputes.
+int g_stefxCgWorldGeneration = 1;
+#define STEFX_GROUND_CACHE_SLOTS 64
+struct stefxGroundCache_t {
+	int entity, generation;
+	vec3_t origin;
+	qboolean hasShadow, hasFeet, hasHead;
+	trace_t shadow;
+	int feetContents, headContents;
+};
+static stefxGroundCache_t s_stefxGroundCache[STEFX_GROUND_CACHE_SLOTS];
+static stefxGroundCache_t *STEFX_GroundCache( const centity_t *cent ) {
+	const int number = cent->currentState.number;
+	stefxGroundCache_t *c = &s_stefxGroundCache[number & (STEFX_GROUND_CACHE_SLOTS - 1)];
+	if ( c->entity != number || c->generation != g_stefxCgWorldGeneration ||
+		memcmp( c->origin, cent->lerpOrigin, sizeof( vec3_t ) ) ) {
+		c->entity = number;
+		c->generation = g_stefxCgWorldGeneration;
+		VectorCopy( cent->lerpOrigin, c->origin );
+		c->hasShadow = c->hasFeet = c->hasHead = qfalse;
+	}
+	return c;
+}
+#define STEFX_GROUND_CACHE 1
+#endif
 static qboolean CG_PlayerShadow( centity_t *cent, float *shadowPlane ) {
 	vec3_t		end, mins = {-7, -7, 0}, maxs = {7, 7, 2};
 	trace_t		trace;
@@ -2481,7 +2571,18 @@ static qboolean CG_PlayerShadow( centity_t *cent, float *shadowPlane ) {
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	STEFX_PLAYER_PHASE( 0x81, cent );
 #endif
+#if STEFX_GROUND_CACHE
+	stefxGroundCache_t *ground = STEFX_GroundCache( cent );
+	if ( ground->hasShadow ) {
+		trace = ground->shadow;
+	} else {
+		cgi_CM_BoxTrace( &trace, cent->lerpOrigin, end, mins, maxs, 0, MASK_PLAYERSOLID );
+		ground->shadow = trace;
+		ground->hasShadow = qtrue;
+	}
+#else
 	cgi_CM_BoxTrace( &trace, cent->lerpOrigin, end, mins, maxs, 0, MASK_PLAYERSOLID );
+#endif
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	STEFX_PLAYER_PHASE( 0x82, cent );
 #endif
@@ -2544,7 +2645,18 @@ void CG_PlayerSplash( centity_t *cent ) {
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	STEFX_PLAYER_PHASE( 0x91, cent );
 #endif
+#if STEFX_GROUND_CACHE
+	stefxGroundCache_t *ground = STEFX_GroundCache( cent );
+	if ( ground->hasFeet ) {
+		contents = ground->feetContents;
+	} else {
+		contents = cgi_CM_PointContents( end, 0 );
+		ground->feetContents = contents;
+		ground->hasFeet = qtrue;
+	}
+#else
 	contents = cgi_CM_PointContents( end, 0 );
+#endif
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	STEFX_PLAYER_PHASE( 0x92, cent );
 #endif
@@ -2559,7 +2671,17 @@ void CG_PlayerSplash( centity_t *cent ) {
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	STEFX_PLAYER_PHASE( 0x93, cent );
 #endif
+#if STEFX_GROUND_CACHE
+	if ( ground->hasHead ) {
+		contents = ground->headContents;
+	} else {
+		contents = cgi_CM_PointContents( start, 0 );
+		ground->headContents = contents;
+		ground->hasHead = qtrue;
+	}
+#else
 	contents = cgi_CM_PointContents( start, 0 );
+#endif
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
 	STEFX_PLAYER_PHASE( 0x94, cent );
 #endif
@@ -4181,6 +4303,9 @@ void CG_Player( centity_t *cent ) {
 
 	cent->gent->client->renderInfo.legsFrame = cent->pe.legs.frame;
 	cent->gent->client->renderInfo.torsoFrame = cent->pe.torso.frame;
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+	STEFX_TraceCorpseDraw( cent );
+#endif
 
 	// add powerups floating behind the player
 	CG_PlayerPowerups( cent );

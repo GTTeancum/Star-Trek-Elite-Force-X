@@ -3728,7 +3728,7 @@ static void EFFe_HandleSaveGameKey(int key)
 		{
 			s_saveOverwritePending = qfalse;
 #ifdef _XBOX
-			XBLF("STEFX_SAVELOAD_MENU: overwrite cancelled cursor=%d", s_cursor);
+			XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: overwrite cancelled cursor=%d", s_cursor);
 #endif
 		}
 		else
@@ -3757,7 +3757,7 @@ static void EFFe_HandleSaveGameKey(int key)
 	if (s_cursor == 0)
 	{
 #ifdef _XBOX
-		XBLF("STEFX_SAVELOAD_MENU: create-new accepted existing=%d", s_saveCount);
+		XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: create-new accepted existing=%d", s_saveCount);
 #endif
 		if (UI_EFSave_CreateNew(qtrue))
 		{
@@ -3772,13 +3772,13 @@ static void EFFe_HandleSaveGameKey(int key)
 	{
 		s_saveOverwritePending = qtrue;
 #ifdef _XBOX
-		XBLF("STEFX_SAVELOAD_MENU: overwrite armed index=%d name='%s'", s_cursor - 1, UI_EFSave_Name(s_cursor - 1));
+		XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: overwrite armed index=%d name='%s'", s_cursor - 1, UI_EFSave_Name(s_cursor - 1));
 #endif
 		return;
 	}
 
 #ifdef _XBOX
-	XBLF("STEFX_SAVELOAD_MENU: overwrite confirmed index=%d name='%s'", s_cursor - 1, UI_EFSave_Name(s_cursor - 1));
+	XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: overwrite confirmed index=%d name='%s'", s_cursor - 1, UI_EFSave_Name(s_cursor - 1));
 #endif
 	if (UI_EFSave_Overwrite(s_cursor - 1, qtrue))
 	{

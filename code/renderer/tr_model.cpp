@@ -10,6 +10,7 @@
 #ifdef _XBOX
 #include "../win32/xb_log.h"
 #include "mdr_frame_codec.h"
+#include "mdr_quat_codec.h"
 #endif
 
 #if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
@@ -92,6 +93,7 @@ struct CachedEndianedModelBinary_s
 	int iMdrFrameCount;
 	int iMdrFramePatchOffsetsOffset;
 	int iMdrFramePatchesOffset;
+	int iMdrPackedFrameSize;
 #endif
 #endif
 	ShaderRegisterData_t ShaderRegisterData;
@@ -115,6 +117,7 @@ struct CachedEndianedModelBinary_s
 		iMdrFrameCount = 0;
 		iMdrFramePatchOffsetsOffset = 0;
 		iMdrFramePatchesOffset = 0;
+		iMdrPackedFrameSize = 0;
 #endif
 #endif
 		ShaderRegisterData.clear();
@@ -171,6 +174,7 @@ static void RE_RegisterModels_FreeDiskImage(CachedEndianedModelBinary_t &cachedM
 	cachedModel.iMdrFrameCount = 0;
 	cachedModel.iMdrFramePatchOffsetsOffset = 0;
 	cachedModel.iMdrFramePatchesOffset = 0;
+	cachedModel.iMdrPackedFrameSize = 0;
 	STEFX_ClearMdrFrameCache();
 #endif
 }
@@ -425,7 +429,14 @@ void *RE_RegisterModels_Malloc(int iSize, void *pvDiskBufferIfJustLoaded, const 
 				else
 #endif
 				{
+#if defined(STEFX_ELITE_FORCE_SP)
+					// The process heap is used only while it leaves the system reserve free.
+					extern qboolean Z_STEFX_HeapAllowed(int bytes, const char *what);
+					pvDiskBufferIfJustLoaded = Z_STEFX_HeapAllowed(iSize, "model")
+						? HeapAlloc(GetProcessHeap(), 0, iSize) : NULL;
+#else
 					pvDiskBufferIfJustLoaded = HeapAlloc(GetProcessHeap(), 0, iSize);
+#endif
 					if (!pvDiskBufferIfJustLoaded)
 					{
 #if defined(STEFX_ELITE_FORCE_SP)
@@ -994,7 +1005,10 @@ static qboolean STEFX_IsDefaultPlayerMdrFallbackName(const char *name)
 }
 
 #define STEFX_BORG_MDR_FRAME_GROUPS 5
-#define STEFX_BORG_MDR_FRAME_CACHE_SLOTS 32
+// A full firefight (about 20 characters, two animated models each, current and
+// previous frame) touches roughly 80 frames per refresh. 32 slots thrashed and
+// re-decoded every frame two or three times; 128 holds a whole refresh.
+#define STEFX_BORG_MDR_FRAME_CACHE_SLOTS 128
 #define STEFX_BORG_MDR_MAX_FRAME_BYTES 1024
 #define STEFX_MDR_BLOCK_FRAMES 16
 static byte s_stefxMdrBlockRaw[STEFX_MDR_BLOCK_FRAMES * STEFX_BORG_MDR_MAX_FRAME_BYTES];
@@ -1020,6 +1034,44 @@ static stefxMdrBoundsKey_t s_stefxMdrBoundsKeys[16];
 extern "C" volatile unsigned int g_SPXBMdrBounds[3] = {0}; // hits, full-frame queries, block fills
 static const md4Header_t *s_stefxMdrBlockHeader;
 static int s_stefxMdrBlockIndex = -1;
+// Compact-rotation blocks stay decoded in the first half of s_stefxMdrBlockPacked;
+// each frame is rebuilt into s_stefxMdrBlockRaw only when it is first read.
+// Bit n set: frame n of the current block is valid in s_stefxMdrBlockRaw.
+static unsigned int s_stefxMdrBlockUnpackedMask = 0;
+static int s_stefxMdrBlockFrames = 0;
+static int s_stefxMdrBlockBones = 0;
+static qboolean s_stefxMdrBlockQuat = qfalse;
+
+static void STEFX_MdrBlockUnpackFrame(int within)
+{
+	if (!s_stefxMdrBlockQuat || within < 0 || within >= s_stefxMdrBlockFrames ||
+		(s_stefxMdrBlockUnpackedMask & (1u << within)))
+		return;
+	StefxMdrQuat::UnpackBlock(s_stefxMdrBlockPacked + within * StefxMdrQuat::PackedStride(s_stefxMdrBlockBones),
+		s_stefxMdrBlockRaw + within * StefxMdrQuat::FullStride(s_stefxMdrBlockBones), 1, s_stefxMdrBlockBones);
+	s_stefxMdrBlockUnpackedMask |= 1u << within;
+}
+
+// The 40-byte header (bounds, origin, radius) of frame `within` of the current
+// block. Compact blocks keep headers verbatim, so no frame needs rebuilding.
+static const byte *STEFX_MdrBlockFrameHeader(int within, int fullStride)
+{
+	if (s_stefxMdrBlockQuat && !(s_stefxMdrBlockUnpackedMask & (1u << within)))
+		return s_stefxMdrBlockPacked + within * StefxMdrQuat::PackedStride(s_stefxMdrBlockBones);
+	return s_stefxMdrBlockRaw + within * fullStride;
+}
+
+// One 24-byte bone of frame `within` of the current block, rebuilding only that
+// bone when the frame has not been unpacked (same bytes as a full unpack).
+static void STEFX_MdrBlockCopyBone(int within, int bone, int fullStride, md4CompBone_t *out)
+{
+	if (s_stefxMdrBlockQuat && !(s_stefxMdrBlockUnpackedMask & (1u << within)))
+		StefxMdrQuat::UnpackBone(s_stefxMdrBlockPacked + within * StefxMdrQuat::PackedStride(s_stefxMdrBlockBones),
+			bone, out->Comp);
+	else
+		memcpy(out, s_stefxMdrBlockRaw + within * fullStride + offsetof(md4CompFrame_t, bones) +
+			bone * sizeof(md4CompBone_t), sizeof(md4CompBone_t));
+}
 
 typedef struct
 {
@@ -1057,9 +1109,11 @@ static model_t *s_stefxBorgMdrModels[MAX_MOD_KNOWN];
 static int s_stefxBorgMdrModelCount;
 
 extern void *Z_TryMalloc(int size, memtag_t tag, int alignment);
+extern qboolean Z_STEFX_HeapAllowed(int bytes, const char *what);
 static byte *STEFX_AllocMdrStorage(int bytes, qboolean *heapAllocated)
 {
-	byte *memory = (byte *)HeapAlloc(GetProcessHeap(), 0, bytes);
+	// The process heap is used only while it leaves the system reserve free.
+	byte *memory = Z_STEFX_HeapAllowed(bytes, "mdr") ? (byte *)HeapAlloc(GetProcessHeap(), 0, bytes) : NULL;
 	*heapAllocated = memory ? qtrue : qfalse;
 	if (!memory) memory = (byte *)Z_TryMalloc(bytes, TAG_MODEL_MD3, 32);
 	XBLog_WriteCriticalf("STEFX_MDR_STORAGE: bytes=%d heap=%d allocated=%d", bytes, *heapAllocated, memory ? 1 : 0);
@@ -1243,6 +1297,7 @@ static void STEFX_AssignMdrFrameStorage(model_t *mod, const CachedEndianedModelB
 	mod->stefxMdrFrameBaseCount = modelBin.iMdrFrameBaseCount;
 	mod->stefxMdrFrameSize = modelBin.iMdrFrameSize;
 	mod->stefxMdrFrameCount = modelBin.iMdrFrameCount;
+	mod->stefxMdrPackedFrameSize = modelBin.iMdrPackedFrameSize;
 	mod->stefxMdrFramePatchOffsets = modelBin.iMdrFramePatchOffsetsOffset
 		? (const unsigned int *)(allocation + modelBin.iMdrFramePatchOffsetsOffset)
 		: NULL;
@@ -1356,13 +1411,39 @@ const void *R_STEFX_GetMDRFrame(const md4Header_t *header, int frame)
 				unsigned int next = mod->stefxMdrFramePatchOffsets[block + 1];
 				const byte *source = mod->stefxMdrFramePatches + offset;
 				const int capacity = mod->dataSize - (mod->stefxMdrFramePatches - (const byte *)header);
-				if (capacity <= 0 || next > (unsigned int)capacity || next <= offset ||
-					!StefxMdrFrame::Decode(source, next - offset, s_stefxMdrBlockRaw,
-					 bytes, mod->stefxMdrFrameSize, s_stefxMdrBlockPacked, sizeof(s_stefxMdrBlockPacked)))
+				if (capacity <= 0 || next > (unsigned int)capacity || next <= offset)
 					Com_Error(ERR_DROP, "Invalid MDR animation block %s:%d", mod->name, block);
+				if (mod->stefxMdrPackedFrameSize > 0)
+				{
+					// Compact rotations: decode into the first half of the packed
+					// scratch, using the second half as codec work. Frames are rebuilt
+					// to the original 24-byte bones one at a time as they are read.
+					const int packedStride = mod->stefxMdrPackedFrameSize;
+					const int packedBytes = frames * packedStride;
+					const int half = (int)sizeof(s_stefxMdrBlockPacked) / 2;
+					if (packedStride != StefxMdrQuat::PackedStride(header->numBones) ||
+						mod->stefxMdrFrameSize != StefxMdrQuat::FullStride(header->numBones) ||
+						packedBytes > half || bytes > (int)sizeof(s_stefxMdrBlockRaw) ||
+						!StefxMdrFrame::Decode(source, next - offset, s_stefxMdrBlockPacked,
+						 packedBytes, packedStride, s_stefxMdrBlockPacked + half, half))
+						Com_Error(ERR_DROP, "Invalid MDR animation block %s:%d", mod->name, block);
+					s_stefxMdrBlockQuat = qtrue;
+					s_stefxMdrBlockUnpackedMask = 0;
+				}
+				else
+				{
+					if (!StefxMdrFrame::Decode(source, next - offset, s_stefxMdrBlockRaw,
+						 bytes, mod->stefxMdrFrameSize, s_stefxMdrBlockPacked, sizeof(s_stefxMdrBlockPacked)))
+						Com_Error(ERR_DROP, "Invalid MDR animation block %s:%d", mod->name, block);
+					s_stefxMdrBlockQuat = qfalse;
+					s_stefxMdrBlockUnpackedMask = ~0u;
+				}
+				s_stefxMdrBlockFrames = frames;
+				s_stefxMdrBlockBones = header->numBones;
 				s_stefxMdrBlockHeader = header;
 				s_stefxMdrBlockIndex = block;
 			}
+			STEFX_MdrBlockUnpackFrame(frame % STEFX_MDR_BLOCK_FRAMES);
 			memcpy(cache->data, s_stefxMdrBlockRaw +
 				(frame % STEFX_MDR_BLOCK_FRAMES) * mod->stefxMdrFrameSize, mod->stefxMdrFrameSize);
 			return cache->data;
@@ -1422,8 +1503,8 @@ const void *R_STEFX_GetSplitMDRBounds(const md4Header_t *header, int frame)
         const int stride = (int)offsetof(md4CompFrame_t, bones) + header->numBones * sizeof(md4CompBone_t);
         int frames = header->numFrames - block * STEFX_MDR_BLOCK_FRAMES;
         if (frames > STEFX_MDR_BLOCK_FRAMES) frames = STEFX_MDR_BLOCK_FRAMES;
-        for (int i = 0; i < frames; ++i)
-            memcpy(&s_stefxMdrWork.playback.bounds[slot][i], s_stefxMdrBlockRaw + i * stride, sizeof(out));
+        for (int i = 0; i < frames && i < s_stefxMdrBlockFrames; ++i)
+            memcpy(&s_stefxMdrWork.playback.bounds[slot][i], STEFX_MdrBlockFrameHeader(i, stride), sizeof(out));
         s_stefxMdrBoundsKeys[slot].header = header;
         s_stefxMdrBoundsKeys[slot].block = block;
         if (++g_SPXBMdrBounds[2] == 1)
@@ -1657,37 +1738,70 @@ static qboolean STEFX_TryStreamMdrFile(const char *name, void **buffer, qboolean
 	transforms = Cvar_Get("stefx_mdr_frame_codec", "1", 0)->integer != 0;
 #endif
 	const int blockFrames = header.numFrames < STEFX_MDR_BLOCK_FRAMES ? header.numFrames : STEFX_MDR_BLOCK_FRAMES;
-	const int blockBytes = blockFrames * frameSize;
+	// Compact rotations (issue #6 memory work, mdr_quat_codec.h): blocks hold
+	// each bone rotation as a quaternion and are rebuilt to the original 24-byte
+	// bones when decoded. A block that does not convert within 8 quantisation
+	// steps sends the whole model back to the original layout.
+	bool quat = Cvar_Get("stefx_mdrQuat", "1", 0)->integer != 0 &&
+		StefxMdrQuat::FullStride(header.numBones) == frameSize;
+	int quatWorst = 0;
+	int encodeStride = frameSize;
+	int blockBytes = blockFrames * frameSize;
 	byte *const transformWork = s_stefxMdrBlockPacked;
-	byte *const encodedWork = transformWork + blockBytes;
-	// An expanded candidate can never beat the raw block. Keep winning types
-	// and sizes (three bytes per block) in the unused tail of existing scratch;
-	// unusually wide or long models retain the full search in both passes.
-	byte *const plan = blocks * 3 <= (int)sizeof(s_stefxMdrBlockPacked) - 2 * blockBytes
-		? encodedWork + blockBytes : NULL;
+	byte *encodedWork = transformWork + blockBytes;
+	byte *plan = NULL;
 	qboolean valid = qtrue;
-	// A size pass avoids retaining the complete source file beside the packed
-	// model. Both passes read sequentially and use bounded reusable workspace.
-	s_stefxMdrBlockHeader = NULL;
-	memset(s_stefxMdrBoundsKeys, 0, sizeof(s_stefxMdrBoundsKeys));
-	memset(s_tagBlockKeys, 0, sizeof(s_tagBlockKeys));
-	for (block = 0; block < blocks; ++block)
+	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-		int frames = header.numFrames - block * STEFX_MDR_BLOCK_FRAMES;
-		if (frames > STEFX_MDR_BLOCK_FRAMES) frames = STEFX_MDR_BLOCK_FRAMES;
-		int bytes = frames * frameSize;
-		if (FS_Read(s_stefxMdrBlockRaw, bytes, file) != bytes) { valid = qfalse; break; }
-		int type;
-		int encoded = StefxMdrFrame::Encode(s_stefxMdrBlockRaw, bytes, frameSize, transforms,
-			NULL, 0, transformWork, encodedWork, blockBytes, s_stefxMdrWork.dictionary, &type);
-		if (!encoded) { valid = qfalse; break; }
-		if (plan)
+		bool quatRefused = false;
+		encodeStride = quat ? StefxMdrQuat::PackedStride(header.numBones) : frameSize;
+		blockBytes = blockFrames * encodeStride;
+		encodedWork = transformWork + blockBytes;
+		// An expanded candidate can never beat the raw block. Keep winning types
+		// and sizes (three bytes per block) in the unused tail of existing scratch;
+		// unusually wide or long models retain the full search in both passes.
+		plan = blocks * 3 <= (int)sizeof(s_stefxMdrBlockPacked) - 2 * blockBytes
+			? encodedWork + blockBytes : NULL;
+		valid = qtrue;
+		packedBytes = 0;
+		// A size pass avoids retaining the complete source file beside the packed
+		// model. Both passes read sequentially and use bounded reusable workspace.
+		s_stefxMdrBlockHeader = NULL;
+		memset(s_stefxMdrBoundsKeys, 0, sizeof(s_stefxMdrBoundsKeys));
+		memset(s_tagBlockKeys, 0, sizeof(s_tagBlockKeys));
+		for (block = 0; block < blocks; ++block)
 		{
-			plan[block * 3] = (byte)type;
-			plan[block * 3 + 1] = (byte)encoded;
-			plan[block * 3 + 2] = (byte)(encoded >> 8);
+			int frames = header.numFrames - block * STEFX_MDR_BLOCK_FRAMES;
+			if (frames > STEFX_MDR_BLOCK_FRAMES) frames = STEFX_MDR_BLOCK_FRAMES;
+			int bytes = frames * frameSize;
+			if (FS_Read(s_stefxMdrBlockRaw, bytes, file) != bytes) { valid = qfalse; break; }
+			if (quat)
+			{
+				if (!StefxMdrQuat::PackBlock(s_stefxMdrBlockRaw, frames, header.numBones, 8, &quatWorst))
+				{
+					quatRefused = true;
+					valid = qfalse;
+					break;
+				}
+				bytes = frames * encodeStride;
+			}
+			int type;
+			int encoded = StefxMdrFrame::Encode(s_stefxMdrBlockRaw, bytes, encodeStride, transforms,
+				NULL, 0, transformWork, encodedWork, blockBytes, s_stefxMdrWork.dictionary, &type);
+			if (!encoded) { valid = qfalse; break; }
+			if (plan)
+			{
+				plan[block * 3] = (byte)type;
+				plan[block * 3 + 1] = (byte)encoded;
+				plan[block * 3 + 2] = (byte)(encoded >> 8);
+			}
+			packedBytes += encoded;
 		}
-		packedBytes += encoded;
+		if (!quatRefused) break;
+		XBLog_WriteCriticalf("STEFX_MDR_QUAT: refused model='%s' block=%d worst=%d, keeping original layout",
+			name, block, quatWorst);
+		quat = false;
+		FS_Seek(file, sizeof(header), FS_SEEK_SET);
 	}
 	const int allocationBytes = geometry + tableBytes + packedBytes;
 	if (!valid || allocationBytes >= length - 8192)
@@ -1733,17 +1847,23 @@ static qboolean STEFX_TryStreamMdrFile(const char *name, void **buffer, qboolean
 		if (frames > STEFX_MDR_BLOCK_FRAMES) frames = STEFX_MDR_BLOCK_FRAMES;
 		int bytes = frames * frameSize;
 		if (FS_Read(s_stefxMdrBlockRaw, bytes, file) != bytes) { valid = qfalse; break; }
+		if (quat)
+		{
+			// Same conversion as the size pass, which already validated it.
+			if (!StefxMdrQuat::PackBlock(s_stefxMdrBlockRaw, frames, header.numBones, -1, NULL)) { valid = qfalse; break; }
+			bytes = frames * encodeStride;
+		}
 		int count;
 		if (plan)
 		{
 			const byte *choice = plan + block * 3;
 			const int encoded = choice[1] | ((int)choice[2] << 8);
-			count = StefxMdrFrame::EncodeSelected(s_stefxMdrBlockRaw, bytes, frameSize, choice[0], encoded,
+			count = StefxMdrFrame::EncodeSelected(s_stefxMdrBlockRaw, bytes, encodeStride, choice[0], encoded,
 				packed + cursor, packedBytes - cursor, transformWork, blockBytes, s_stefxMdrWork.dictionary);
 		}
 		else
 		{
-			count = StefxMdrFrame::Encode(s_stefxMdrBlockRaw, bytes, frameSize, transforms,
+			count = StefxMdrFrame::Encode(s_stefxMdrBlockRaw, bytes, encodeStride, transforms,
 				packed + cursor, packedBytes - cursor, transformWork, encodedWork, blockBytes,
 				s_stefxMdrWork.dictionary);
 		}
@@ -1772,10 +1892,11 @@ static qboolean STEFX_TryStreamMdrFile(const char *name, void **buffer, qboolean
 	entry.iMdrFrameCount = header.numFrames;
 	entry.iMdrFramePatchOffsetsOffset = geometry;
 	entry.iMdrFramePatchesOffset = geometry + tableBytes;
+	entry.iMdrPackedFrameSize = quat ? encodeStride : 0;
 	*buffer = compact;
 	*cached = qfalse;
-	XBLog_WriteCriticalf("STEFX_MDR_BLOCK: model='%s' original=%d resident=%d saved=%d blocks=%d",
-		name, length, allocationBytes, length - allocationBytes, blocks);
+	XBLog_WriteCriticalf("STEFX_MDR_BLOCK: model='%s' original=%d resident=%d saved=%d blocks=%d quat=%d quatWorst=%d",
+		name, length, allocationBytes, length - allocationBytes, blocks, quat ? 1 : 0, quatWorst);
 	return qtrue;
 }
 #endif
@@ -2494,6 +2615,42 @@ void R_STEFX_PrepareCoopModelLODs(void)
 		if (mod->type == MOD_MESH && !mod->md3[1] && !mod->md3[2])
 			RE_RegisterModel(mod->name);
 	}
+}
+#endif
+
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
+// Resident model images for the memory log (issue #6 memory work). Read-only.
+void R_STEFX_LogResidentModels(const char *label)
+{
+	int heapBytes = 0, zoneBytes = 0, fileBytes = 0, mdrBytes = 0, count = 0;
+	if (!CachedModels) return;
+	for (CachedModels_t::iterator it = CachedModels->begin(); it != CachedModels->end(); ++it)
+	{
+		const CachedEndianedModelBinary_t &entry = it->second;
+		if (!entry.pModelDiskImage) continue;
+		const char *where = entry.bFileBuffer ? "file" : (entry.bHeapAllocated ? "heap" : "zone");
+		if (entry.bFileBuffer) fileBytes += entry.iAllocSize;
+		else if (entry.bHeapAllocated) heapBytes += entry.iAllocSize;
+		else zoneBytes += entry.iAllocSize;
+		if (entry.bMdrCompacted) mdrBytes += entry.iAllocSize;
+		++count;
+		if (entry.iAllocSize >= 65536)
+			XBLog_WriteCriticalf("STEFX_MEMLOG_MODEL: label=%s model='%s' bytes=%d where=%s mdr=%d level=%d",
+				label ? label : "-", it->first.c_str(), entry.iAllocSize, where, entry.bMdrCompacted ? 1 : 0,
+				entry.iLastLevelUsedOn);
+	}
+	XBLog_WriteCriticalf("STEFX_MEMLOG_MODELS: label=%s count=%d heap=%d zone=%d file=%d mdr=%d",
+		label ? label : "-", count, heapBytes, zoneBytes, fileBytes, mdrBytes);
+}
+
+// Registry use for the cgame level preload (issue #6), so it can leave
+// headroom below the fixed model and skin tables instead of filling them.
+void R_STEFX_GetRegistryUse( int *models, int *modelMax, int *skins, int *skinMax )
+{
+	if ( models ) *models = tr.numModels;
+	if ( modelMax ) *modelMax = MAX_MOD_KNOWN;
+	if ( skins ) *skins = tr.numSkins;
+	if ( skinMax ) *skinMax = MAX_SKINS;
 }
 #endif
 
@@ -3283,8 +3440,9 @@ static const md4CompBone_t *R_STEFX_TagBone(const md4Header_t *header, int frame
 			const int offset = offsetof(md4CompFrame_t, bones) + bone * sizeof(md4CompBone_t);
 			const int left = header->numFrames - block * STEFX_MDR_BLOCK_FRAMES;
 			const int count = left < STEFX_MDR_BLOCK_FRAMES ? left : STEFX_MDR_BLOCK_FRAMES;
-			for (int i = 0; i < count; ++i)
-				memcpy(&s_stefxMdrWork.playback.tagBones[slot][i], s_stefxMdrBlockRaw + i * stride + offset, sizeof(md4CompBone_t));
+			(void)offset;
+			for (int i = 0; i < count && i < s_stefxMdrBlockFrames; ++i)
+				STEFX_MdrBlockCopyBone(i, bone, stride, &s_stefxMdrWork.playback.tagBones[slot][i]);
 			key.header = header;
 			key.block = block;
 			key.bone = bone;

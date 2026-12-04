@@ -8039,7 +8039,7 @@ static qboolean UI_EFSave_QueueWrite(const char *name, const char *source, qbool
 	if (!name || !name[0] || strstr(name, "..") || strchr(name, '/') || strchr(name, '\\'))
 	{
 #ifdef _XBOX
-		XBLF("STEFX_SAVELOAD_MENU: save rejected source='%s' name='%s'",
+		XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: save rejected source='%s' name='%s'",
 			source ? source : "", name ? name : "");
 #endif
 		return qfalse;
@@ -8056,7 +8056,7 @@ static qboolean UI_EFSave_QueueWrite(const char *name, const char *source, qbool
 #endif
 	Com_sprintf(command, sizeof(command), "%s %s\n", verb, name);
 #ifdef _XBOX
-	XBLF("STEFX_SAVELOAD_MENU: save queued source='%s' name='%s' command='%s'",
+	XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: save queued source='%s' name='%s' command='%s'",
 		source ? source : "", name, command);
 #endif
 #if defined(STEFX_HW_FRAME_DIAGNOSTICS) && !defined(STEFX_SP_HOSTED_MP)
@@ -8078,7 +8078,7 @@ qboolean UI_EFSave_CreateNew(qboolean nativeMenuSubmission)
 	UI_EFSave_Refresh("new-slot");
 	if (s_saveListIncomplete)
 	{
-		XBLF("STEFX_SAVELOAD_MENU: save rejected source='new' reason='list incomplete or full'");
+		XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: save rejected source='new' reason='list incomplete or full'");
 		return qfalse;
 	}
 	for (candidate = 0; candidate < MAX_SAVELOADFILES; ++candidate)
@@ -8100,7 +8100,7 @@ qboolean UI_EFSave_CreateNew(qboolean nativeMenuSubmission)
 	}
 
 #ifdef _XBOX
-	XBLF("STEFX_SAVELOAD_MENU: save rejected source='new' reason='all %d slots occupied'", MAX_SAVELOADFILES);
+	XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: save rejected source='new' reason='all %d slots occupied'", MAX_SAVELOADFILES);
 #endif
 	return qfalse;
 }
@@ -8110,7 +8110,7 @@ qboolean UI_EFSave_Overwrite(int index, qboolean nativeMenuSubmission)
 	if (!UI_EFSave_ValidIndex(index))
 	{
 #ifdef _XBOX
-		XBLF("STEFX_SAVELOAD_MENU: overwrite rejected index=%d count=%d", index, s_savegame.saveFileCnt);
+		XBLog_WriteCriticalf("STEFX_SAVELOAD_MENU: overwrite rejected index=%d count=%d", index, s_savegame.saveFileCnt);
 #endif
 		return qfalse;
 	}

@@ -1685,6 +1685,12 @@ public:
 	{
 		// Sanity checks:
 		assert( (glaPages != PAGES_IN_RAM) && (p == &pages[glaPages]) );
+		// Release builds too: only the current borrower may return the block.
+		if( glaPages == PAGES_IN_RAM || p != &pages[glaPages] )
+		{
+			Com_Printf( "WARNING: BonePoolTempFree ignored p=%p lentPages=%d\n", p, PAGES_IN_RAM - glaPages );
+			return;
+		}
 
 		// Fix up the data, who knows what kind of crap is in there now:
 		for( int i = glaPages; i < PAGES_IN_RAM; ++i )
@@ -1698,6 +1704,21 @@ public:
 			fetchBone( -swappedClients[j], swappedPages[j] * QUATS_PER_PAGE );
 
 		swappedPageCount = 0;
+	}
+
+	// Pages currently lent out by TempAlloc (0 when nobody holds the block).
+	int TempPagesLent( void ) const
+	{
+		return PAGES_IN_RAM - glaPages;
+	}
+
+	// Whether TempAlloc(size) would succeed right now, without taking anything.
+	bool TempCanAlloc( unsigned long size ) const
+	{
+		if( glaPages != PAGES_IN_RAM )
+			return false;
+		const unsigned long tempPages = (size / sizeof(vvBonePoolPage)) + 1;
+		return tempPages < (unsigned long)glaPages;
 	}
 
 	// Dump out a list of the pages currently loaded:
@@ -1748,6 +1769,16 @@ void *BonePoolTempAlloc( unsigned long size )
 void BonePoolTempFree( void *p )
 {
 	TheBonePool.TempFree( p );
+}
+
+int BonePoolTempPagesLent( void )
+{
+	return TheBonePool.TempPagesLent();
+}
+
+qboolean BonePoolTempCanAlloc( unsigned long size )
+{
+	return TheBonePool.TempCanAlloc( size ) ? qtrue : qfalse;
 }
 
 /*******************************************************************************************************************/

@@ -281,7 +281,12 @@ static byte *STEFX_AllocHeapFileBuffer(int len, const char *qpath)
 	// buffer.  The Xbox process heap can become too fragmented for the next MDR
 	// even though enough page-backed memory remains, so use the same VirtualAlloc
 	// path for both persistent asset classes before falling back to HeapAlloc.
-	if (tag == TAG_BSP || tag == TAG_MODEL_MD3)
+	// Both persistent classes have a zone fallback below, so they take page-backed
+	// memory only while it leaves the system reserve free (issue #6).
+	extern qboolean Z_STEFX_HeapAllowed(int bytes, const char *what);
+	const bool persistent = tag == TAG_BSP || tag == TAG_MODEL_MD3;
+	const bool pagesAllowed = !persistent || Z_STEFX_HeapAllowed(allocSize, "file");
+	if (persistent && pagesAllowed)
 	{
 		g_SPXBFileAllocStage = 0x11;
 		base = (byte *)VirtualAlloc(NULL, allocSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -290,7 +295,7 @@ static byte *STEFX_AllocHeapFileBuffer(int len, const char *qpath)
 			allocator = STEFX_FILE_ALLOC_VIRTUAL;
 		}
 	}
-	if (!base)
+	if (!base && pagesAllowed)
 	{
 		g_SPXBFileAllocStage = 0x12;
 		base = (byte *)HeapAlloc(GetProcessHeap(), 0, allocSize);

@@ -19,8 +19,30 @@ extern void *BonePoolTempAlloc( unsigned long size );
 extern void BonePoolTempFree( void *p );
 extern void *TempAlloc( unsigned long size );
 extern void TempFree( void );
+extern int TempAllocMark( void );
+extern void TempFreeToMark( int mark );
+extern int TempAllocUsed( void );
+extern int BonePoolTempPagesLent( void );
 
 extern void SP_DrawSPLoadScreen( void );
+
+// The decoder's own allocations come from the scratch sandbox that savegames
+// also use. Remember where this movie's allocations begin, so a movie that
+// fails to start returns exactly what it took instead of keeping it until
+// some later movie happens to stop.
+static int s_binkStartTempMark = -1;
+
+static void BinkVideo_ReleaseFailedStart( const char *reason, const char *filename )
+{
+	const int usedBefore = TempAllocUsed();
+	if( s_binkStartTempMark >= 0 )
+	{
+		TempFreeToMark( s_binkStartTempMark );
+		s_binkStartTempMark = -1;
+	}
+	XBLF( "STEFX_SCRATCH: movie start failed reason=%s file='%s' tempUsedBefore=%d tempUsedAfter=%d bonePagesLent=%d",
+		reason, filename ? filename : "<null>", usedBefore, TempAllocUsed(), BonePoolTempPagesLent() );
+}
 
 static bool BinkVideo_IsEFFrontendIntroMovie(const char *filename)
 {
@@ -199,6 +221,13 @@ bool BinkVideo::Start(const char *filename, float xOrigin, float yOrigin, float 
 	g_SPXBCinPhase = 404;
 #endif
 
+	if( TempAllocUsed() != 0 || BonePoolTempPagesLent() != 0 )
+	{
+		XBLF( "STEFX_SCRATCH: movie start found scratch in use tempUsed=%d bonePagesLent=%d file='%s'",
+			TempAllocUsed(), BonePoolTempPagesLent(), filename ? filename : "<null>" );
+	}
+	s_binkStartTempMark = TempAllocMark();
+
 	// Just use the zone for bink allocations:
 	RADSetMemory( AllocWrapper, FreeWrapper );
 #ifdef _XBOX
@@ -278,6 +307,7 @@ bool BinkVideo::Start(const char *filename, float xOrigin, float yOrigin, float 
 		_snprintf(binkLog, sizeof(binkLog) - 1, "JA: BinkVideo::Start BinkOpen failed file='%s' flags=0x%x", filename ? filename : "<null>", BINKSNDTRACK | BINKALPHA);
 		binkLog[sizeof(binkLog) - 1] = '\0';
 		XBLog_Write(binkLog);
+		BinkVideo_ReleaseFailedStart( "open", filename );
 		return false;
 	}
 	_snprintf(binkLog, sizeof(binkLog) - 1, "JA: BinkVideo::Start BinkOpen ok file='%s' w=%d h=%d frames=%d flags=0x%x", filename ? filename : "<null>", bink->Width, bink->Height, bink->Frames, bink->OpenFlags);
@@ -343,6 +373,7 @@ bool BinkVideo::Start(const char *filename, float xOrigin, float yOrigin, float 
 				rgbaBytes + yuy2Bytes, bink->Width, bink->Height);
 			BinkClose( bink );
 			bink = NULL;
+			BinkVideo_ReleaseFailedStart( "frame-buffer", filename );
 			return false;
 		}
 		overlayMemory[0] = (byte *)buffer + rgbaBytes;
@@ -365,6 +396,16 @@ bool BinkVideo::Start(const char *filename, float xOrigin, float yOrigin, float 
 #ifdef _XBOX
 		g_SPXBCinPhase = 441;
 #endif
+		if( !buffer )
+		{
+			// Never decode into a block we were not given.
+			XBLF("STEFX: BinkVideo::Start alpha buffer allocation failed bytes=%u w=%u h=%u",
+				bink->Width * bink->Height * 4, bink->Width, bink->Height);
+			BinkClose( bink );
+			bink = NULL;
+			BinkVideo_ReleaseFailedStart( "alpha-buffer", filename );
+			return false;
+		}
 		XBLog_Write("JA: BinkVideo::Start allocated alpha movie buffer");
 	}
 
@@ -571,6 +612,7 @@ void BinkVideo::Stop(void)
 
 	// Now free all the temp memory that Bink took with it's internal allocations:
 	TempFree();
+	s_binkStartTempMark = -1;
 
 	if( !alpha && (cls.state == CA_CINEMATIC || cls.state == CA_ACTIVE) )
         re.InitDissolve(qfalse);

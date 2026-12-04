@@ -228,7 +228,7 @@ static int CL_STEFX_ActiveCommandServerTime(void)
 			}
 			fclose(timeFile);
 		}
-		XBLF("STEFX: active command serverTime gate=%d", serverTime);
+		XBLog_WriteCriticalf("STEFX: active command serverTime gate=%d", serverTime);
 	}
 
 	return serverTime;
@@ -255,14 +255,14 @@ static int CL_STEFX_QueueActiveCommands(void)
 		{
 			if (s_missingLogBudget > 0)
 			{
-				XBLF("STEFX: active command file missing '%s' errno=%d winerr=%lu",
+				XBLog_WriteCriticalf("STEFX: active command file missing '%s' errno=%d winerr=%lu",
 					activeCommandPaths[pathIndex], errno, GetLastError());
 				--s_missingLogBudget;
 			}
 			continue;
 		}
 
-		XBLF("STEFX: active command file opened '%s'", activeCommandPaths[pathIndex]);
+		XBLog_WriteCriticalf("STEFX: active command file opened '%s'", activeCommandPaths[pathIndex]);
 		while (fgets(commandLine, sizeof(commandLine), activeCommandFile))
 		{
 			commandLine[strcspn(commandLine, "\r\n")] = '\0';
@@ -283,7 +283,7 @@ static int CL_STEFX_QueueActiveCommands(void)
 
 	if (queued > 0)
 	{
-		XBLF("STEFX: active command hook complete queued=%d state=%d cgame=%d sv=%d",
+		XBLog_WriteCriticalf("STEFX: active command hook complete queued=%d state=%d cgame=%d sv=%d",
 			queued, (int)cls.state, (int)cls.cgameStarted, (int)com_sv_running->integer);
 	}
 	return queued;
@@ -395,6 +395,210 @@ static void CL_STEFX_DirectCoopTick(void)
 		s_stefxDirectCoopStarted = qtrue;
 		XBLF("STEFX_DIRECT_COOP invoke state=%d realtime=%d", (int)cls.state, cls.realtime);
 		Cbuf_AddText("ui_ef_coop\n");
+	}
+}
+
+/*
+ * Test-only save soak (XEMU harness). Enabled only by D:\ef_sp_save_soak.txt.
+ * After a New Game reaches normal play it repeatedly does what a player does:
+ * Start (the real Escape key path opens the pause menu and captures the save
+ * thumbnails), opens Save Game, and accepts "Create new save" with the real
+ * key path. Optional "busylast=1" makes the final save see busy scratch memory
+ * to prove the refusal path. No effect without the marker file.
+ */
+enum stefxSaveSoakStage_t
+{
+	STEFX_SAVESOAK_OFF = 0,
+	STEFX_SAVESOAK_WAIT_PLAY,
+	STEFX_SAVESOAK_OPEN_SAVE,
+	STEFX_SAVESOAK_CREATE,
+	STEFX_SAVESOAK_WAIT_DONE,
+	STEFX_SAVESOAK_COMPLETE
+};
+
+static qboolean s_stefxSaveSoakInitialized = qfalse;
+static int s_stefxSaveSoakStage = STEFX_SAVESOAK_OFF;
+static int s_stefxSaveSoakStageStart = 0;
+static int s_stefxSaveSoakPlayStart = -1;
+static int s_stefxSaveSoakDone = 0;
+static int s_stefxSaveSoakTarget = 3;
+static int s_stefxSaveSoakBusyLast = 0;
+
+static void CL_STEFX_SaveSoakSetStage(int stage, const char *reason)
+{
+	s_stefxSaveSoakStage = stage;
+	s_stefxSaveSoakStageStart = cls.realtime;
+	XBLog_WriteCriticalf("STEFX_SAVE_SOAK: stage=%d reason=%s done=%d target=%d state=%d paused=%d catcher=0x%x realtime=%d",
+		stage, reason, s_stefxSaveSoakDone, s_stefxSaveSoakTarget, (int)cls.state,
+		cl_paused ? cl_paused->integer : -1, cls.keyCatchers, cls.realtime);
+}
+
+static void CL_STEFX_SaveSoakPress(int key)
+{
+	CL_KeyEvent(key, qtrue, cls.realtime);
+	CL_KeyEvent(key, qfalse, cls.realtime + 1);
+}
+
+/*
+ * Test-only: "clearsaves=1" in the soak marker deletes this title's saves
+ * (everything except Settings) before the soak starts, so the first save of
+ * a New Game runs against an empty save list. Only used on a copied XEMU
+ * drive; names are collected first, then deleted.
+ */
+static void CL_STEFX_SaveSoakClearSaves(void)
+{
+	XGAME_FIND_DATA findData;
+	char names[32][MAX_GAMENAME];
+	WCHAR wideNames[32][MAX_GAMENAME];
+	int count = 0;
+	int deleted = 0;
+	int i;
+	HANDLE search = XFindFirstSaveGame("U:\\", &findData);
+	if (search != INVALID_HANDLE_VALUE)
+	{
+		do
+		{
+			char name[MAX_GAMENAME];
+			const size_t length = wcstombs(name, findData.szSaveGameName, sizeof(name));
+			if (length == 0 || length >= sizeof(name) || !Q_stricmp(name, "Settings"))
+				continue;
+			if (count >= 32)
+				break;
+			Q_strncpyz(names[count], name, sizeof(names[count]));
+			wcsncpy(wideNames[count], findData.szSaveGameName, MAX_GAMENAME - 1);
+			wideNames[count][MAX_GAMENAME - 1] = 0;
+			++count;
+		} while (XFindNextSaveGame(search, &findData));
+		XFindClose(search);
+	}
+	for (i = 0; i < count; ++i)
+	{
+		const DWORD result = XDeleteSaveGame("U:\\", wideNames[i]);
+		if (result == ERROR_SUCCESS)
+			++deleted;
+		XBLog_WriteCriticalf("STEFX_SAVE_SOAK: clear-save name='%s' result=%lu", names[i], (unsigned long)result);
+	}
+	XBLog_WriteCriticalf("STEFX_SAVE_SOAK: clear-saves found=%d deleted=%d", count, deleted);
+}
+
+static void CL_STEFX_SaveSoakTick(void)
+{
+	extern bool in_camera;
+	int stageElapsed;
+
+	if (!s_stefxSaveSoakInitialized)
+	{
+		const char *markerPaths[] = { "D:\\ef_sp_save_soak.txt", "E:\\ef_sp_save_soak.txt", NULL };
+		int pathIndex;
+		s_stefxSaveSoakInitialized = qtrue;
+		for (pathIndex = 0; markerPaths[pathIndex]; ++pathIndex)
+		{
+			FILE *marker = fopen(markerPaths[pathIndex], "r");
+			if (marker)
+			{
+				char line[128];
+				int saves = 0;
+				int busyLast = 0;
+				int clearSaves = 0;
+				line[0] = '\0';
+				if (fgets(line, sizeof(line), marker))
+				{
+					const char *p = strstr(line, "saves=");
+					const char *b = strstr(line, "busylast=");
+					const char *c = strstr(line, "clearsaves=");
+					if (p) saves = atoi(p + 6);
+					if (b) busyLast = atoi(b + 9);
+					if (c) clearSaves = atoi(c + 11);
+				}
+				fclose(marker);
+				if (clearSaves)
+				{
+					CL_STEFX_SaveSoakClearSaves();
+				}
+				if (saves >= 1 && saves <= 8)
+					s_stefxSaveSoakTarget = saves;
+				s_stefxSaveSoakBusyLast = busyLast ? 1 : 0;
+				Cvar_Set("stefx_testSaveMemoryBusy", "0");
+				CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_WAIT_PLAY, "marker-enabled");
+				XBLog_WriteCriticalf("STEFX_SAVE_SOAK: marker='%s' saves=%d busylast=%d",
+					markerPaths[pathIndex], s_stefxSaveSoakTarget, s_stefxSaveSoakBusyLast);
+				break;
+			}
+		}
+	}
+
+	if (s_stefxSaveSoakStage == STEFX_SAVESOAK_OFF || s_stefxSaveSoakStage == STEFX_SAVESOAK_COMPLETE)
+	{
+		return;
+	}
+
+	stageElapsed = cls.realtime - s_stefxSaveSoakStageStart;
+	switch (s_stefxSaveSoakStage)
+	{
+	case STEFX_SAVESOAK_WAIT_PLAY:
+		// Ordinary play: active, not in a scripted camera, no menu open.
+		if (cls.state != CA_ACTIVE || !cls.cgameStarted || in_camera || cls.keyCatchers ||
+			(cl_paused && cl_paused->integer))
+		{
+			s_stefxSaveSoakPlayStart = -1;
+			break;
+		}
+		if (s_stefxSaveSoakPlayStart < 0)
+		{
+			s_stefxSaveSoakPlayStart = cls.realtime;
+			break;
+		}
+		if (cls.realtime - s_stefxSaveSoakPlayStart >= 8000)
+		{
+			if (s_stefxSaveSoakBusyLast && s_stefxSaveSoakDone == s_stefxSaveSoakTarget - 1)
+			{
+				Cvar_Set("stefx_testSaveMemoryBusy", "1");
+			}
+			CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_OPEN_SAVE, "press-start");
+			CL_STEFX_SaveSoakPress(A_ESCAPE);
+		}
+		break;
+
+	case STEFX_SAVESOAK_OPEN_SAVE:
+		if (stageElapsed >= 1500)
+		{
+			CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_CREATE, "open-save-game");
+			// Run now: queued text would sit behind any scripted "wait" commands.
+			Cmd_ExecuteString("ui_ef_savegame");
+		}
+		break;
+
+	case STEFX_SAVESOAK_CREATE:
+		if (stageElapsed >= 1500)
+		{
+			CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_WAIT_DONE, "accept-create-new");
+			CL_STEFX_SaveSoakPress(A_ENTER);
+		}
+		break;
+
+	case STEFX_SAVESOAK_WAIT_DONE:
+		if (stageElapsed >= 6000 && !cls.keyCatchers && !(cl_paused && cl_paused->integer))
+		{
+			++s_stefxSaveSoakDone;
+			Cvar_Set("stefx_testSaveMemoryBusy", "0");
+			s_stefxSaveSoakPlayStart = -1;
+			if (s_stefxSaveSoakDone >= s_stefxSaveSoakTarget)
+			{
+				CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_COMPLETE, "all-saves-attempted");
+			}
+			else
+			{
+				CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_WAIT_PLAY, "next-save");
+			}
+		}
+		else if (stageElapsed >= 30000)
+		{
+			XBLog_WriteCriticalf("STEFX_SAVE_SOAK: menu still open after 30s catcher=0x%x paused=%d",
+				cls.keyCatchers, cl_paused ? cl_paused->integer : -1);
+			Cvar_Set("stefx_testSaveMemoryBusy", "0");
+			CL_STEFX_SaveSoakSetStage(STEFX_SAVESOAK_COMPLETE, "stuck-menu");
+		}
+		break;
 	}
 }
 
@@ -1335,6 +1539,29 @@ void CL_Disconnect_f( void ) {
 
 /*
 =================
+CL_STEFX_MemLog_f
+
+Writes the zone, physical memory, texture pool and resident model
+breakdown to the log (issue #6 memory work). Read-only.
+=================
+*/
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
+extern void Z_STEFX_LogTagSizes(const char *label);
+extern void R_STEFX_LogResidentModels(const char *label);
+extern "C" void STEFX_MemLogTexturePools(const char *label);
+static void CL_STEFX_MemLog_f( void ) {
+	char label[64];
+	_snprintf(label, sizeof(label) - 1, "%s@%d", Cmd_Argc() > 1 ? Cmd_Argv(1) : "manual", (int)cl.serverTime);
+	label[sizeof(label) - 1] = '\0';
+	Z_STEFX_LogTagSizes(label);
+	STEFX_MemLogTexturePools(label);
+	XBLog_WriteCriticalf("STEFX_MEMLOG_AUDIO: label=%s audioUsed=%u", label, (unsigned int)g_SPXBAudioMemUsed);
+	R_STEFX_LogResidentModels(label);
+}
+#endif
+
+/*
+=================
 CL_Vid_Restart_f
 
 Restart the video subsystem
@@ -2080,8 +2307,8 @@ void CL_Frame ( int msec,float fractionMsec ) {
 	if (!s_stefxActiveCommandsQueued && cls.state == CA_ACTIVE && !s_stefxActiveCommandStateLogged)
 	{
 		s_stefxActiveCommandStateLogged = qtrue;
-		XBLF("STEFX: active command state entered state=%d cgame=%d serverTime=%d realtime=%d",
-			(int)cls.state, (int)cls.cgameStarted, cl.serverTime, cls.realtime);
+		XBLog_WriteCriticalf("STEFX: active command state entered state=%d cgame=%d serverTime=%d realtime=%d harness=%d",
+			(int)cls.state, (int)cls.cgameStarted, cl.serverTime, cls.realtime, (int)CL_STEFX_SmokeHarnessEnabled());
 	}
 	if (CL_STEFX_SmokeHarnessEnabled()
 		&& !s_stefxActiveCommandsQueued && cls.state == CA_ACTIVE
@@ -2090,10 +2317,12 @@ void CL_Frame ( int msec,float fractionMsec ) {
 	{
 		++s_stefxActiveCommandAttempts;
 		s_stefxActiveCommandNextPollTime = cls.realtime + 1000;
+		XBLog_WriteCriticalf("STEFX: active command attempt=%d serverTime=%d realtime=%d",
+			s_stefxActiveCommandAttempts, cl.serverTime, cls.realtime);
 		if (CL_STEFX_QueueActiveCommands() > 0 || s_stefxActiveCommandAttempts >= 20)
 		{
 			s_stefxActiveCommandsQueued = qtrue;
-			XBLF("STEFX: active command hook armed-off attempts=%d", s_stefxActiveCommandAttempts);
+			XBLog_WriteCriticalf("STEFX: active command hook armed-off attempts=%d", s_stefxActiveCommandAttempts);
 		}
 	}
 #endif
@@ -2189,6 +2418,7 @@ void CL_Frame ( int msec,float fractionMsec ) {
 #endif
 #if defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
 	CL_STEFX_DirectCoopTick();
+	CL_STEFX_SaveSoakTick();
 	CL_STEFX_MiniSoakTick();
 #endif
 #endif
@@ -3846,6 +4076,9 @@ void CL_Init( void ) {
 	Cmd_AddCommand ("clientinfo", CL_Clientinfo_f);
 	Cmd_AddCommand ("snd_restart", CL_Snd_Restart_f);
 	Cmd_AddCommand ("vid_restart", CL_Vid_Restart_f);
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
+	Cmd_AddCommand ("stefx_memlog", CL_STEFX_MemLog_f);
+#endif
 	Cmd_AddCommand ("disconnect", CL_Disconnect_f);
 	Cmd_AddCommand ("cinematic", CL_PlayCinematic_f);
 	Cmd_AddCommand ("ingamecinematic", CL_PlayInGameCinematic_f);

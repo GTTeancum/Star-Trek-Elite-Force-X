@@ -1946,6 +1946,16 @@ void EndSkinTextures( void )
 	s_bUseSkinAllocator = false;
 }
 
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP)
+// Texture pool use for the memory log (issue #6 memory work). Read-only.
+extern "C" void STEFX_MemLogTexturePools( const char *label )
+{
+	XBLog_WriteCriticalf("STEFX_MEMLOG_TEXTURES: label=%s staticUsed=%u staticCap=%u skinUsed=%u skinCap=%u skinPeak=%u",
+		label ? label : "-", gStaticTextures.Size(), gStaticTextures.Capacity(), gSkinTextures.Size(),
+		gSkinTextures.Capacity(), gSkinTextures.Peak());
+}
+#endif
+
 #if defined(STEFX_HW_FRAME_DIAGNOSTICS)
 extern "C" unsigned int STEFX_SkinTextureSwapCount( void )
 {

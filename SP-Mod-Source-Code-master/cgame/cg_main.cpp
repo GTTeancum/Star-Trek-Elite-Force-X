@@ -179,6 +179,10 @@ vmCvar_t 	cg_timescale;
 vmCvar_t	cg_skippingcin;
 vmCvar_t	cg_stefxSmokeUnlockPlayer;
 vmCvar_t	cg_stefxCullHiddenPlayers;
+vmCvar_t	cg_stefxLevelPreload;
+vmCvar_t	cg_stefxLevelPreloadReserveKB;
+vmCvar_t	cg_stefxLevelPreloadLargestKB;
+vmCvar_t	cg_stefxLevelPreloadSpawners;
 vmCvar_t	cg_stefxSmokeInput;
 vmCvar_t	cg_stefxSmokeInputStart;
 vmCvar_t	cg_stefxSplitScreen;
@@ -270,6 +274,10 @@ cvarTable_t		cvarTable[] = {
 	{ &cg_skippingcin, "skippingCinematic", "0", CVAR_ROM},
 	{ &cg_stefxSmokeUnlockPlayer, "stefx_smoke_unlock_player", "0", CVAR_TEMP },
 	{ &cg_stefxCullHiddenPlayers, "cg_stefxCullHiddenPlayers", "1", 0 },
+	{ &cg_stefxLevelPreload, "stefx_levelPreload", "1", 0 },
+	{ &cg_stefxLevelPreloadReserveKB, "stefx_levelPreloadReserveKB", "3072", 0 },
+	{ &cg_stefxLevelPreloadLargestKB, "stefx_levelPreloadLargestKB", "1024", 0 },
+	{ &cg_stefxLevelPreloadSpawners, "stefx_levelPreloadSpawners", "1", 0 },
 	{ &cg_stefxSmokeInput, "stefx_smoke_input", "0", CVAR_TEMP },
 	{ &cg_stefxSmokeInputStart, "stefx_smoke_input_start", "71000", CVAR_TEMP },
 	{ &cg_stefxSplitScreen, "stefx_splitScreen", "0", CVAR_TEMP },
@@ -1059,6 +1067,190 @@ void CG_RegisterClientModels (int entityNum)
 
 }
 
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+/*
+Level-start character preload (issue #6).
+
+Characters placed in the level used to register their models on first sight,
+one per frame, which stalls the first seconds of play. While the loading
+screen is still up, register them here instead. Every preload is gated on
+zone headroom; when memory is short the character is left to the existing
+draw-time path, which still registers it before it is drawn.
+*/
+extern void Z_GetFreeSummary( int *freeBytes, int *largestFreeBlock );
+extern void R_STEFX_GetRegistryUse( int *models, int *modelMax, int *skins, int *skinMax );
+extern void NPC_Precache ( gentity_t *spawner );
+static int s_stefxLevelPreloaded = 0;
+static int s_stefxLevelPreloadSkipped = 0;
+static int s_stefxLevelPreloadMs = 0;
+
+// Characters that teleport in later only exist as spawners at load time.
+// Their character types are registered once each, behind the same guards.
+#define STEFX_SPAWNER_PRELOAD_TYPES		64
+#define STEFX_SPAWNER_PRELOAD_TABLE_MARGIN	32
+static const char *s_stefxSpawnerPreloadTypes[STEFX_SPAWNER_PRELOAD_TYPES];
+static int s_stefxSpawnerPreloadTypeCount = 0;
+static int s_stefxSpawnerPreloaded = 0;
+static int s_stefxSpawnerPreloadSkipped = 0;
+static int s_stefxSpawnerPreloadMs = 0;
+static qboolean s_stefxSpawnerPreloadActive = qfalse;
+
+// NPC_Precache asks this whether it may register the spawner's models now.
+qboolean CG_STEFX_SpawnerPreloadActive( void )
+{
+	return s_stefxSpawnerPreloadActive;
+}
+
+static void CG_STEFX_LevelPreloadBegin( void )
+{
+	s_stefxLevelPreloaded = 0;
+	s_stefxLevelPreloadSkipped = 0;
+	s_stefxLevelPreloadMs = 0;
+	memset( s_stefxSpawnerPreloadTypes, 0, sizeof( s_stefxSpawnerPreloadTypes ) );
+	s_stefxSpawnerPreloadTypeCount = 0;
+	s_stefxSpawnerPreloaded = 0;
+	s_stefxSpawnerPreloadSkipped = 0;
+	s_stefxSpawnerPreloadMs = 0;
+	s_stefxSpawnerPreloadActive = qfalse;
+}
+
+static qboolean CG_STEFX_SpawnerTypeSeen( const char *type )
+{
+	for ( int i = 0; i < s_stefxSpawnerPreloadTypeCount; ++i )
+	{
+		if ( s_stefxSpawnerPreloadTypes[i] && !Q_stricmp( s_stefxSpawnerPreloadTypes[i], type ) )
+		{
+			return qtrue;
+		}
+	}
+	return qfalse;
+}
+
+// Wraps the original spawner precache. Sounds and effects are registered as
+// before in every case; the models are added only when headroom allows.
+static void CG_STEFX_LevelPreloadSpawner( int entityNum )
+{
+	gentity_t *ent = &g_entities[entityNum];
+	const char *type = ent->NPC_type;
+	const char *reason = NULL;
+	const int reserveBytes = cg_stefxLevelPreloadReserveKB.integer * 1024;
+	const int largestBytes = cg_stefxLevelPreloadLargestKB.integer * 1024;
+	int freeBefore = 0, largestBefore = 0, freeAfter = 0, largestAfter = 0;
+	int models = 0, modelMax = 0, skins = 0, skinMax = 0;
+
+	if ( !cg_stefxLevelPreload.integer || !cg_stefxLevelPreloadSpawners.integer )
+	{
+		NPC_Precache( ent );
+		return;
+	}
+	if ( !type || !type[0] || !Q_stricmp( type, "random" ) )
+	{
+		reason = "untyped";
+	}
+	else if ( CG_STEFX_SpawnerTypeSeen( type ) )
+	{
+		NPC_Precache( ent );	// already registered this level; sounds only
+		return;
+	}
+
+	Z_GetFreeSummary( &freeBefore, &largestBefore );
+	R_STEFX_GetRegistryUse( &models, &modelMax, &skins, &skinMax );
+	if ( !reason && ( freeBefore < reserveBytes || largestBefore < largestBytes ) )
+	{
+		reason = "memory";
+	}
+	else if ( !reason && ( models + STEFX_SPAWNER_PRELOAD_TABLE_MARGIN > modelMax ||
+		skins + STEFX_SPAWNER_PRELOAD_TABLE_MARGIN > skinMax ) )
+	{
+		reason = "registry";
+	}
+	if ( reason )
+	{
+		++s_stefxSpawnerPreloadSkipped;
+		XBLog_WriteCriticalf( "STEFX_LEVEL_PRELOAD: spawner-skip entity=%d npc='%s' reason=%s zoneFreeKB=%d largestKB=%d models=%d/%d skins=%d/%d",
+			entityNum, type ? type : "", reason, freeBefore / 1024, largestBefore / 1024,
+			models, modelMax, skins, skinMax );
+		NPC_Precache( ent );
+		return;
+	}
+
+	const unsigned int started = (unsigned int)cgi_Milliseconds();
+	s_stefxSpawnerPreloadActive = qtrue;
+	NPC_Precache( ent );
+	s_stefxSpawnerPreloadActive = qfalse;
+	const unsigned int elapsed = (unsigned int)cgi_Milliseconds() - started;
+	s_stefxSpawnerPreloadMs += (int)elapsed;
+	++s_stefxSpawnerPreloaded;
+	if ( s_stefxSpawnerPreloadTypeCount < STEFX_SPAWNER_PRELOAD_TYPES )
+	{
+		s_stefxSpawnerPreloadTypes[s_stefxSpawnerPreloadTypeCount++] = type;
+	}
+	Z_GetFreeSummary( &freeAfter, &largestAfter );
+	R_STEFX_GetRegistryUse( &models, &modelMax, &skins, &skinMax );
+	XBLog_WriteCriticalf( "STEFX_LEVEL_PRELOAD: spawner entity=%d npc='%s' ms=%u zoneCostKB=%d zoneFreeKB=%d largestKB=%d models=%d/%d skins=%d/%d",
+		entityNum, type, elapsed, ( freeBefore - freeAfter ) / 1024, freeAfter / 1024, largestAfter / 1024,
+		models, modelMax, skins, skinMax );
+}
+
+static qboolean CG_STEFX_LevelPreloadClient( int entityNum )
+{
+	gentity_t *ent = &g_entities[entityNum];
+	const int reserveBytes = cg_stefxLevelPreloadReserveKB.integer * 1024;
+	const int largestBytes = cg_stefxLevelPreloadLargestKB.integer * 1024;
+	int freeBefore = 0, largestBefore = 0, freeAfter = 0, largestAfter = 0;
+	unsigned int started;
+	unsigned int elapsed;
+
+	if ( !cg_stefxLevelPreload.integer || !ent->client )
+	{
+		return qfalse;
+	}
+
+	Z_GetFreeSummary( &freeBefore, &largestBefore );
+	if ( freeBefore < reserveBytes || largestBefore < largestBytes )
+	{
+		++s_stefxLevelPreloadSkipped;
+		XBLog_WriteCriticalf( "STEFX_LEVEL_PRELOAD: skip entity=%d npc='%s' reason=memory zoneFreeKB=%d largestKB=%d reserveKB=%d minLargestKB=%d",
+			entityNum, ent->NPC_type ? ent->NPC_type : "", freeBefore / 1024, largestBefore / 1024,
+			cg_stefxLevelPreloadReserveKB.integer, cg_stefxLevelPreloadLargestKB.integer );
+		return qfalse;
+	}
+
+	started = (unsigned int)cgi_Milliseconds();
+	CG_RegisterClientModels( entityNum );
+	elapsed = (unsigned int)cgi_Milliseconds() - started;
+	s_stefxLevelPreloadMs += (int)elapsed;
+	Z_GetFreeSummary( &freeAfter, &largestAfter );
+
+	if ( ent->client->clientInfo.infoValid )
+	{
+		++s_stefxLevelPreloaded;
+	}
+	else
+	{
+		++s_stefxLevelPreloadSkipped;
+	}
+	XBLog_WriteCriticalf( "STEFX_LEVEL_PRELOAD: entity=%d npc='%s' ok=%d ms=%u zoneCostKB=%d zoneFreeKB=%d largestKB=%d",
+		entityNum, ent->NPC_type ? ent->NPC_type : "", ent->client->clientInfo.infoValid ? 1 : 0, elapsed,
+		( freeBefore - freeAfter ) / 1024, freeAfter / 1024, largestAfter / 1024 );
+	return ent->client->clientInfo.infoValid ? qtrue : qfalse;
+}
+
+static void CG_STEFX_LevelPreloadEnd( void )
+{
+	int freeNow = 0, largestNow = 0;
+	int models = 0, modelMax = 0, skins = 0, skinMax = 0;
+	Z_GetFreeSummary( &freeNow, &largestNow );
+	R_STEFX_GetRegistryUse( &models, &modelMax, &skins, &skinMax );
+	XBLog_WriteCriticalf( "STEFX_LEVEL_PRELOAD: summary map='%s' enabled=%d preloaded=%d deferred=%d totalMs=%d zoneFreeKB=%d largestKB=%d",
+		cgs.mapname, cg_stefxLevelPreload.integer, s_stefxLevelPreloaded, s_stefxLevelPreloadSkipped,
+		s_stefxLevelPreloadMs, freeNow / 1024, largestNow / 1024 );
+	XBLog_WriteCriticalf( "STEFX_LEVEL_PRELOAD: spawner-summary map='%s' enabled=%d types=%d skipped=%d totalMs=%d models=%d/%d skins=%d/%d",
+		cgs.mapname, cg_stefxLevelPreloadSpawners.integer, s_stefxSpawnerPreloaded, s_stefxSpawnerPreloadSkipped,
+		s_stefxSpawnerPreloadMs, models, modelMax, skins, skinMax );
+}
+#endif
+
 //===================================================================================
 extern	cvar_t	*com_buildScript;
 sfxHandle_t CG_RegisterSexedSound(char* string)
@@ -1410,6 +1602,9 @@ static void CG_RegisterGraphics( void ) {
 #ifdef _XBOX
 	XBLF("STEFX: CG_RegisterGraphics entity precache limit=%d", ENTITYNUM_WORLD);
 #endif
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+	CG_STEFX_LevelPreloadBegin();
+#endif
 	for (i=0 ; i < ENTITYNUM_WORLD ; i++)
 	{
 		if(g_entities[i].inuse || i == 0)
@@ -1442,8 +1637,13 @@ static void CG_RegisterGraphics( void ) {
 						// The new renderer registration invalidates those handles; keep
 						// deferred loading, but require registration before the next draw.
 						g_entities[i].client->clientInfo.infoValid = qfalse;
-#endif
+						// Preload behind the loading screen when memory allows;
+						// otherwise the draw-time path registers it as before.
+						if ( !CG_STEFX_LevelPreloadClient( i ) &&
+							stefxEntityPrecacheLogBudget > 0 )
+#else
 						if ( stefxEntityPrecacheLogBudget > 0 )
+#endif
 						{
 							XBLF("STEFX: CG_RegisterGraphics entity=%d defer client model registration to draw",
 								i);
@@ -1535,7 +1735,11 @@ static void CG_RegisterGraphics( void ) {
 						g_entities[i].NPC_type);
 				}
 #endif
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+				CG_STEFX_LevelPreloadSpawner( i );
+#else
 				NPC_Precache( &g_entities[i] );
+#endif
 #ifdef _XBOX
 				if ( stefxEntityPrecacheLogBudget > 0 )
 				{
@@ -1556,6 +1760,9 @@ static void CG_RegisterGraphics( void ) {
 		}
 	}
 
+#if defined(_XBOX) && defined(STEFX_ELITE_FORCE_SP) && !defined(STEFX_SP_HOSTED_MP)
+	CG_STEFX_LevelPreloadEnd();
+#endif
 #ifdef _XBOX
 	XBLog_Write("STEFX: CG_RegisterGraphics after entity precache loop");
 	XBLog_Write("STEFX: CG_RegisterGraphics before default greeting precache");

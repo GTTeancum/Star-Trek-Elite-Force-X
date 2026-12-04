@@ -78,6 +78,27 @@ extern qboolean  g_loadsaveGameNameInitialized;
 
 extern void *TempAlloc( unsigned long size );
 extern void TempFree();
+extern int TempAllocMark( void );
+extern void TempFreeToMark( int mark );
+extern int TempAllocUsed( void );
+extern int TempAllocCapacity( void );
+extern int BonePoolTempPagesLent( void );
+
+// Where this save/load's full buffer began in the sandbox it shares with the
+// movie player. The buffer (and the zlib state allocated after it) is
+// released back to this point only; other users' blocks stay untouched.
+static int sg_FullBufferTempMark = -1;
+static void SG_ReleaseFullBuffer( void )
+{
+	if ( sg_FullBufferTempMark >= 0 )
+	{
+		TempFreeToMark( sg_FullBufferTempMark );
+	}
+	sg_FullBuffer = NULL;
+	sg_FullBufferPtr = NULL;
+	sg_FullBufferEnd = NULL;
+	sg_FullBufferTempMark = -1;
+}
 
 #define filepathlength 120
 
@@ -345,7 +366,9 @@ static byte *CompressMem_AllocScratchBuffer(int iSize)
 //		gpbCompBlock = (byte *) Z_Malloc(iSize, TAG_TEMP_WORKSPACE, qfalse);
 		extern void *BonePoolTempAlloc( unsigned long size );
 		gpbCompBlock = (byte *) BonePoolTempAlloc( iSize );
-		giCompBlockSize = iSize;
+		// Record the size only when the borrow succeeded, so a later call
+		// cannot "reuse" a NULL block.
+		giCompBlockSize = gpbCompBlock ? iSize : 0;
 	}
 
 
@@ -516,6 +539,12 @@ qboolean SG_CloseWrite()
 #endif
 		sg_CompressedBufferSize = SG_ZIB_COMPRESSEDBUFFERSIZE;
 		sg_CompressedBuffer =  CompressMem_AllocScratchBuffer(sg_CompressedBufferSize);//allocate memory
+		if ( !sg_CompressedBuffer || !sg_FullBuffer )
+		{
+			XBLog_WriteCriticalf("STEFX_SAVE_MEMORY: close refused compressBuffer=%d fullBuffer=%d",
+				sg_CompressedBuffer ? 1 : 0, sg_FullBuffer ? 1 : 0);
+			return qfalse;
+		}
 		memset(sg_CompressedBuffer, 0, sg_CompressedBufferSize);
 		
 		sg_CompressedBufferSize = Compress_ZLIB( sg_FullBuffer,sg_FullBufferSize, sg_CompressedBuffer,sg_CompressedBufferSize);
@@ -1772,7 +1801,35 @@ static qboolean SG_WriteSavegameInternal(const char *psPathlessBaseName, qboolea
 #ifdef _XBOX
 	XBLog_WriteRingMarker("STEFX_VV_SAVE: allocate save buffer");
 #endif
-	sg_FullBuffer = (byte *) TempAlloc( fullBufferSize );
+	{
+		// Both scratch blocks are shared with the movie player. Log what is
+		// already borrowed, then refuse the save cleanly if either block is
+		// unavailable; never serialise into memory this save does not own.
+		const int tempUsedBefore = TempAllocUsed();
+		const int bonePagesLentBefore = BonePoolTempPagesLent();
+		const qboolean testBusy = Cvar_VariableIntegerValue( "stefx_testSaveMemoryBusy" ) ? qtrue : qfalse;
+		byte *compressBlock = NULL;
+
+		sg_FullBufferTempMark = TempAllocMark();
+		sg_FullBuffer = testBusy ? NULL : (byte *) TempAlloc( fullBufferSize );
+		if ( sg_FullBuffer )
+		{
+			compressBlock = CompressMem_AllocScratchBuffer( SG_ZIB_COMPRESSEDBUFFERSIZE );
+		}
+		XBLog_WriteCriticalf( "STEFX_SAVE_MEMORY: name='%s' map='%s' tempUsedBefore=%d tempCapacity=%d tempRequest=%lu fullBuffer=%d bonePagesLentBefore=%d compressBlock=%d test=%d",
+			pathlessBaseName, sv_mapname ? sv_mapname->string : "",
+			tempUsedBefore, TempAllocCapacity(), fullBufferSize,
+			sg_FullBuffer ? 1 : 0, bonePagesLentBefore, compressBlock ? 1 : 0, testBusy ? 1 : 0 );
+		if ( !sg_FullBuffer || !compressBlock )
+		{
+			CompressMem_FreeScratchBuffer();
+			SG_ReleaseFullBuffer();
+			sv_testsave->integer = iPrevTestSave;
+			Com_Printf( S_COLOR_RED "Save refused: scratch memory is in use (temp=%d bonePages=%d)\n",
+				tempUsedBefore, bonePagesLentBefore );
+			return qfalse;
+		}
+	}
 
 	sg_FullBufferPtr = sg_FullBuffer;
 	sg_FullBufferEnd = sg_FullBuffer + SG_FULLBUFFERSIZE;
@@ -1798,12 +1855,8 @@ static qboolean SG_WriteSavegameInternal(const char *psPathlessBaseName, qboolea
 		Com_Printf (GetString_FailedToOpenSaveGame(numberedmapname,qfalse));//S_COLOR_RED "Failed to create savegame\n");
 		SG_WipeSavegame( numberedmapname );
 		sv_testsave->integer = iPrevTestSave;
-		if ( sg_FullBuffer )
-		{
-//			Z_Free(	sg_FullBuffer);
-			TempFree();
-			sg_FullBuffer = NULL;	
-		}
+		CompressMem_FreeScratchBuffer();
+		SG_ReleaseFullBuffer();
 		return qfalse;
 
 	}
@@ -1869,21 +1922,13 @@ static qboolean SG_WriteSavegameInternal(const char *psPathlessBaseName, qboolea
 		Com_Printf (GetString_FailedToOpenSaveGame(numberedmapname,qfalse));//S_COLOR_RED "Failed to write savegame!\n");
 		SG_WipeSavegame( numberedmapname );
 		sv_testsave->integer = iPrevTestSave;
-		if ( sg_FullBuffer )
-		{
-//			Z_Free(	sg_FullBuffer);
-			TempFree();
-			sg_FullBuffer = NULL;	
-		}
+		CompressMem_FreeScratchBuffer();
+		SG_ReleaseFullBuffer();
 		return qfalse;
 	}
 
-	if ( sg_FullBuffer )
-	{
-//		Z_Free(	sg_FullBuffer);
-		TempFree();
-		sg_FullBuffer = NULL;	
-	}
+	CompressMem_FreeScratchBuffer();
+	SG_ReleaseFullBuffer();
 	sv_testsave->integer = iPrevTestSave;
 	extern qboolean Script_RunDeferred ( itemDef_t* item, const char **args );
 	extern void ui_resetSaveGameList();
@@ -2033,10 +2078,8 @@ qboolean SG_ReadSavegame(const char *psPathlessBaseName)
 	DWORD dwSigSize = XCalculateSignatureGetSize( XCALCSIG_FLAG_SAVE_GAME );
 
 	if ( sg_FullBuffer)
-	{	
-//		Z_Free(sg_FullBuffer);
-		TempFree();
-		sg_FullBuffer = NULL;
+	{
+		SG_ReleaseFullBuffer();
 	}
 
 	if(!SG_Close())
@@ -2604,6 +2647,11 @@ void loadCompressedData()
 	bufferTransferSize = sg_BufferSize - sg_CurrentBufferPos;
 	compressedsize += bufferTransferSize;
 	compressbuffer = CompressMem_AllocScratchBuffer(compressedsize);	
+	if ( !compressbuffer )
+	{
+		XBLog_WriteCriticalf( "STEFX_SAVE_MEMORY: load refused bonePagesLent=%d request=%d", BonePoolTempPagesLent(), (int)compressedsize );
+		Com_Error( ERR_DROP, "Load failed: scratch memory is in use\n" );
+	}
 	bufferptr = &(sg_Buffer[sg_CurrentBufferPos]);
 	memcpy (compressbuffer, bufferptr,bufferTransferSize);
 
@@ -2634,7 +2682,16 @@ void loadCompressedData()
 
 	if(compressedsize - bufferTransferSize == SG_ZIB_COMPRESSEDBUFFERSIZE) {
 		//File wasn't compressed.
+		if ( sg_FullBufferTempMark < 0 )
+			sg_FullBufferTempMark = TempAllocMark();
 		sg_FullBuffer = (byte *) TempAlloc( uncompressedsize );
+		if ( !sg_FullBuffer )
+		{
+			XBLog_WriteCriticalf( "STEFX_SAVE_MEMORY: load refused tempUsed=%d request=%d", TempAllocUsed(), uncompressedsize );
+			CompressMem_FreeScratchBuffer();
+			SG_ReleaseFullBuffer();
+			Com_Error( ERR_DROP, "Load failed: scratch memory is in use\n" );
+		}
 		memset(sg_FullBuffer, 0, uncompressedsize);
 		sg_FullBufferPtr = sg_FullBuffer;
 		sg_FullBufferEnd = sg_FullBuffer + uncompressedsize;
@@ -2671,7 +2728,16 @@ void loadCompressedData()
 		//		Com_Printf("ZLib Error: wrong data2!!!\n");
 		
 	//		sg_FullBuffer = (byte *) Z_Malloc(uncompressedsize, TAG_TEMP_WORKSPACE, qfalse);
+			if ( sg_FullBufferTempMark < 0 )
+				sg_FullBufferTempMark = TempAllocMark();
 			sg_FullBuffer = (byte *) TempAlloc( uncompressedsize );
+			if ( !sg_FullBuffer )
+			{
+				XBLog_WriteCriticalf( "STEFX_SAVE_MEMORY: load refused tempUsed=%d request=%d", TempAllocUsed(), uncompressedsize );
+				CompressMem_FreeScratchBuffer();
+				SG_ReleaseFullBuffer();
+				Com_Error( ERR_DROP, "Load failed: scratch memory is in use\n" );
+			}
 			sg_FullBufferPtr = sg_FullBuffer;
 			sg_FullBufferEnd = sg_FullBuffer + uncompressedsize;
 

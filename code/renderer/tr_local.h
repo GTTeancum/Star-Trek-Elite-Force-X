@@ -1058,6 +1058,7 @@ typedef struct model_s {
 	int			stefxMdrFrameBaseCount;
 	int			stefxMdrFrameSize;
 	int			stefxMdrFrameCount;
+	int			stefxMdrPackedFrameSize;	// >0: blocks hold the compact rotation layout (mdr_quat_codec.h)
 #endif
 #endif
 /*

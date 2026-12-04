@@ -3468,11 +3468,30 @@ static void XBLog_PrintFilteredRecords(const char *msg)
     }
 }
 
+// The critical-format test runs ~40 substring searches per call. Its answer
+// depends only on the format text (verbose logging is fixed at boot), so it is
+// remembered per format: keyed by address, length and a hash of the text, so a
+// reused buffer with different text is tested afresh.
+struct xblFormatVerdict_t { const char *fmt; unsigned int hash, length; int critical; };
+static xblFormatVerdict_t s_xblFormatVerdicts[512];
+static int xbl_FormatMayBeCriticalCached(const char *fmt)
+{
+    if (!fmt) return xbl_FormatMayBeCritical(fmt);
+    unsigned int hash = 2166136261u, length = 0;
+    for (const unsigned char *p = (const unsigned char *)fmt; *p; ++p, ++length)
+        hash = (hash ^ *p) * 16777619u;
+    xblFormatVerdict_t *v = &s_xblFormatVerdicts[(((unsigned int)fmt >> 2) ^ hash) & 511u];
+    if (v->fmt == fmt && v->hash == hash && v->length == length) return v->critical;
+    v->fmt = fmt; v->hash = hash; v->length = length;
+    v->critical = xbl_FormatMayBeCritical(fmt);
+    return v->critical;
+}
+
 void XBLog_Printf(const char *fmt, ...)
 {
     char    buf[XBL_BUF_SIZE];
     va_list args;
-    if (!g_verboseLog && !xbl_FormatMayBeCritical(fmt)) return;
+    if (!g_verboseLog && !xbl_FormatMayBeCriticalCached(fmt)) return;
     va_start(args, fmt);
     _vsnprintf(buf, sizeof(buf) - 1, fmt, args);
     va_end(args);

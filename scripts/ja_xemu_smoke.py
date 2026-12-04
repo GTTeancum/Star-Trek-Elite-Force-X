@@ -1284,6 +1284,15 @@ def extract_xblog_profiles_from_physical_memory(sock, prefix, log, keep_guest_ra
         b"STEFX_VOICE_PLAY: start",
         b"STEFX: Xbox voice AL stopped",
         b"STEFX: Xbox voice duration stop",
+        b"STEFX_SAVE_MEMORY:",
+        b"STEFX_SAVE_SOAK:",
+        b"STEFX_SCRATCH:",
+        b"STEFX_DEATH_POSE",
+        b"STEFX_DN3_PROOF:",
+        b"STEFX_LOAD_TIMES:",
+        b"STEFX_LEVEL_PRELOAD:",
+        b"STEFX_CORPSE_UPRIGHT:",
+        b"STEFX_CORPSE_SUMMARY:",
     )
     records = []
     try:
@@ -1353,6 +1362,13 @@ def extract_xblog_profiles_from_physical_memory(sock, prefix, log, keep_guest_ra
             is_shader_pressure_total = line.startswith(
                 "STEFX_HW_SHADER_PRESSURE_TOTAL:")
             is_scratch_ring = line.startswith("STEFX_HW_SCRATCH_RING:")
+            # Issue 6 records: drop the printf format strings in the XBE.
+            if line.startswith(("STEFX_SAVE_MEMORY:", "STEFX_SAVE_SOAK:",
+                                "STEFX_SCRATCH:", "STEFX_DEATH_POSE",
+                                "STEFX_DN3_PROOF:", "STEFX_LOAD_TIMES:",
+                                "STEFX_LEVEL_PRELOAD:", "STEFX_CORPSE_UPRIGHT:",
+                                "STEFX_CORPSE_SUMMARY:")) and "%" in line:
+                continue
             if line.startswith("STEFX_CAMERA_BARS:"):
                 if not re.fullmatch(r"STEFX_CAMERA_BARS: time=\d+ camera=[01] visible=[01] alpha=[0-9.e+-]+ height=\d+ target=[01] rect=\d+,\d+,\d+,\d+", line):
                     continue

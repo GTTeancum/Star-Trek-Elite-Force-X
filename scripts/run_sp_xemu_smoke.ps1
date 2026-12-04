@@ -8,6 +8,10 @@ param(
     [switch]$NormalBoot,
     [switch]$MiniSoak,
     [switch]$DirectCoop,
+    [ValidateRange(0, 8)]
+    [int]$SaveSoak = 0,
+    [switch]$SaveSoakBusyLast,
+    [switch]$SaveSoakClearSaves,
     [switch]$DirectHolomatch,
     [switch]$HolomatchPhaserProof,
     [switch]$HolomatchOverlayProof,
@@ -355,6 +359,13 @@ elseif ($DirectCoop) {
         $SmokeAttackEnd += $coopInputDelay
     }
 }
+elseif ($SaveSoak -gt 0) {
+    $NormalBoot = $true
+    $Maps = @("__normal_boot__")
+    if (-not ($Command -match '^set stefx_menu_smoke ')) {
+        $Command += "set stefx_menu_smoke engage"
+    }
+}
 elseif ($NormalBoot) {
     $Maps = @("__normal_boot__")
 }
@@ -380,6 +391,9 @@ $desiredIsoProfile = [ordered]@{
     normalBoot = [bool]$NormalBoot
     miniSoak = [bool]$MiniSoak
     directCoop = [bool]$DirectCoop
+    saveSoak = $SaveSoak
+    saveSoakBusyLast = [bool]$SaveSoakBusyLast
+    saveSoakClearSaves = [bool]$SaveSoakClearSaves
     directHolomatch = [bool]$DirectHolomatch
     holomatchGameType = $HolomatchGameType
     holomatchPlayers = $HolomatchPlayers
@@ -760,6 +774,7 @@ foreach ($mapName in $Maps) {
     Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_normal_boot.txt") -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_mini_soak.txt") -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_direct_coop.txt") -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_save_soak.txt") -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_smoke_harness.txt") -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_level.txt") -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $stageDir "ja_sp_level.txt") -Force -ErrorAction SilentlyContinue
@@ -784,6 +799,11 @@ foreach ($mapName in $Maps) {
     }
     if ($DirectCoop) {
         Set-Content -LiteralPath (Join-Path $stageDir "ef_sp_direct_coop.txt") -Value "1" -Encoding ASCII
+    }
+    if ($SaveSoak -gt 0) {
+        $busyLastValue = [int][bool]$SaveSoakBusyLast
+        $clearSavesValue = [int][bool]$SaveSoakClearSaves
+        Set-Content -LiteralPath (Join-Path $stageDir "ef_sp_save_soak.txt") -Value "saves=$SaveSoak busylast=$busyLastValue clearsaves=$clearSavesValue" -Encoding ASCII
     }
     if ($DirectHolomatch) {
 		$effectiveHolomatchHumanPlayers = if ($HolomatchHumanPlayers -gt 0) { $HolomatchHumanPlayers } else { $HolomatchPlayers }
@@ -881,6 +901,9 @@ foreach ($mapName in $Maps) {
         Remove-Item -LiteralPath (Join-Path $stageDir "ef_sp_postmap_commands.txt") -Force -ErrorAction SilentlyContinue
     }
     if ($ActiveCommand.Count -gt 0) {
+        # Timed client commands are gated by the smoke-harness marker; the
+        # marker alone enables nothing else (input/warp/fast-time need cvars).
+        Set-Content -LiteralPath (Join-Path $stageDir "ef_sp_smoke_harness.txt") -Value "1" -Encoding ASCII
         Set-Content -LiteralPath (Join-Path $stageDir "ef_sp_client_active_commands.txt") -Value $ActiveCommand -Encoding ASCII
         Set-Content -LiteralPath (Join-Path $stageDir "ef_sp_client_active_command_time.txt") -Value ([string]$ActiveCommandServerTime) -Encoding ASCII
     }
