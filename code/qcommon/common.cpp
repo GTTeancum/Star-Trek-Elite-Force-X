@@ -1665,6 +1665,25 @@ void Com_Frame( void ) {
 	unsigned int xboxFirstCommandMsec = 0, xboxSecondCommandMsec = 0;
 	unsigned int xboxCommandStart = 0;
 	unsigned int xboxCommandSerial = 0, xboxFirstCommands = 0, xboxSecondCommands = 0;
+	{
+		// Menus and movies have no gameplay heartbeat. This line shows in a
+		// tester's log whether the main loop keeps running after the picture
+		// stops (issue #2). Every 5 s normally, every 1 s with ef_full_log.txt,
+		// and every 300 frames in case the clock itself stops advancing.
+		static int s_xboxLastAliveTime = 0;
+		static int s_xboxLastAliveFrame = 0;
+		const int aliveInterval = XBLog_FullLogEnabled() ? 1000 : 5000;
+		if (g_SPXBClsState != (unsigned int)CA_ACTIVE &&
+			(s_xboxLastAliveTime == 0 ||
+			 xboxPerfFrameStart - s_xboxLastAliveTime >= aliveInterval ||
+			 com_frameNumber - s_xboxLastAliveFrame >= 300))
+		{
+			XBLog_WriteCriticalf("STEFX_HW_CHECKPOINT alive frame=%d sysms=%d clsState=%u",
+				com_frameNumber, xboxPerfFrameStart, (unsigned int)g_SPXBClsState);
+			s_xboxLastAliveTime = xboxPerfFrameStart;
+			s_xboxLastAliveFrame = com_frameNumber;
+		}
+	}
 #endif
 #if defined(_XBOX) && defined(STEFX_HW_FRAME_DIAGNOSTICS)
 	g_SPXBComFrameDepth++;

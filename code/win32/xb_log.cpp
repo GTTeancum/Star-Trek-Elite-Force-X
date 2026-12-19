@@ -70,6 +70,12 @@ static const char *g_logPath = NULL;
 static HANDLE g_hMirrorLogFile = INVALID_HANDLE_VALUE;
 static const char *g_mirrorLogPath = NULL;
 static int g_verboseLog = 0;
+#define STEFX_XB_FULL_LOG_SWITCH "ef_full_log.txt"
+#ifndef INVALID_FILE_ATTRIBUTES
+#define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
+#endif
+static int g_fullLogSwitch = 0;
+static int g_hwInfoWritten = 0;
 static int g_debugStringMirror = 0;
 static int g_memoryRingOnly = 0;
 static unsigned int g_fileLogBytes = 0;
@@ -2574,10 +2580,313 @@ static int xbl_IsLogMarkerAt(const char *p)
         xbl_starts_with(p, "JA:");
 }
 
+/*
+ * Hardware identification for tester reports (issue #2: upgraded CPUs).
+ * Everything here only reads: CPUID, the time-stamp counter, the ACPI
+ * performance counter, kernel version data and hardware info block.
+ */
+typedef struct { unsigned short Major, Minor, Build, Qfe; } XBL_KRNL_VERSION;
+extern "C" __declspec(dllimport) XBL_KRNL_VERSION XboxKrnlVersion;
+typedef struct { unsigned long Flags; unsigned char GpuRevision; unsigned char McpRevision;
+    unsigned char Unknown3; unsigned char Unknown4; } XBL_HARDWARE_INFO;
+extern "C" __declspec(dllimport) XBL_HARDWARE_INFO XboxHardwareInfo;
+extern "C" __int64 __stdcall KeQueryPerformanceCounter(void);
+extern "C" __int64 __stdcall KeQueryPerformanceFrequency(void);
+
+static void xbl_Cpuid(unsigned int func, unsigned int regs[4])
+{
+    unsigned int a, b, c, d;
+    __asm {
+        mov eax, func
+        cpuid
+        mov a, eax
+        mov b, ebx
+        mov c, ecx
+        mov d, edx
+    }
+    regs[0] = a; regs[1] = b; regs[2] = c; regs[3] = d;
+}
+
+static unsigned __int64 xbl_ReadTsc(void)
+{
+    unsigned __int64 result;
+    __asm {
+        rdtsc
+        mov dword ptr [result], eax
+        mov dword ptr [result + 4], edx
+    }
+    return result;
+}
+
+static void xbl_WriteHardwareInfo(void)
+{
+    unsigned int regs[4];
+    unsigned int maxExt;
+    char vendor[13];
+    char brand[49];
+    unsigned int family, model, stepping, features;
+    __int64 freq, start, now;
+    unsigned __int64 tscStart, tscEnd;
+    unsigned int mhz = 0, measuredMs = 0;
+    MEMORYSTATUS ms;
+
+    xbl_Cpuid(0, regs);
+    memcpy(vendor + 0, &regs[1], 4);
+    memcpy(vendor + 4, &regs[3], 4);
+    memcpy(vendor + 8, &regs[2], 4);
+    vendor[12] = '\0';
+    xbl_Cpuid(1, regs);
+    stepping = regs[0] & 0xf;
+    features = regs[3];
+    model = (regs[0] >> 4) & 0xf;
+    family = (regs[0] >> 8) & 0xf;
+    brand[0] = '\0';
+    xbl_Cpuid(0x80000000u, regs);
+    maxExt = regs[0];
+    if (maxExt >= 0x80000004u && maxExt < 0x8000ffffu) {
+        unsigned int i;
+        for (i = 0; i < 3; ++i) {
+            xbl_Cpuid(0x80000002u + i, regs);
+            memcpy(brand + i * 16, regs, 16);
+        }
+        brand[48] = '\0';
+    }
+
+    /* Time-stamp counter against the ACPI clock over ~100 ms. */
+    freq = KeQueryPerformanceFrequency();
+    if (freq > 0) {
+        const __int64 window = freq / 10;
+        start = KeQueryPerformanceCounter();
+        tscStart = xbl_ReadTsc();
+        do {
+            now = KeQueryPerformanceCounter();
+        } while (now - start < window);
+        tscEnd = xbl_ReadTsc();
+        measuredMs = (unsigned int)(((now - start) * 1000) / freq);
+        if (now > start) {
+            mhz = (unsigned int)(((tscEnd - tscStart) * (unsigned __int64)freq) /
+                ((unsigned __int64)(now - start) * 1000000u));
+        }
+    }
+
+    memset(&ms, 0, sizeof(ms));
+    GlobalMemoryStatus(&ms);
+
+    XBLog_WriteCriticalf(
+        "STEFX_HW_INFO: cpu='%s' family=%u model=%u stepping=%u features=0x%08x brand='%s' measuredMHz=%u window=%ums "
+        "perfFreq=%u ram=%uKB kernel=%u.%u.%u.%u hwFlags=0x%lx gpuRev=0x%02x mcpRev=0x%02x avpack=%u videoFlags=0x%x fullLog=%d",
+        vendor, family, model, stepping, features, brand, mhz, measuredMs, (unsigned int)freq,
+        (unsigned int)(ms.dwTotalPhys / 1024),
+        XboxKrnlVersion.Major, XboxKrnlVersion.Minor, XboxKrnlVersion.Build, XboxKrnlVersion.Qfe,
+        XboxHardwareInfo.Flags, (unsigned int)XboxHardwareInfo.GpuRevision,
+        (unsigned int)XboxHardwareInfo.McpRevision, (unsigned int)XGetAVPack(), (unsigned int)XGetVideoFlags(), g_fullLogSwitch);
+}
+
+/*
+ * Code-integrity check for tester reports (issue #2). Some BIOSes for
+ * upgraded CPUs (CerBIOS "CPU XBE patching") rewrite timing code in a title
+ * as it loads. This compares every preloaded executable section in memory
+ * with the same bytes in the launched XBE file and logs where they differ.
+ * It only reads: the XBE header the loader keeps at its base address, our own
+ * code pages, and the file. The scratch buffer is this file's own static.
+ */
+typedef struct { unsigned short Length; unsigned short MaximumLength; char *Buffer; } XBL_ANSI_STRING;
+/* The kernel exports the string itself (not a pointer to it). */
+extern "C" __declspec(dllimport) XBL_ANSI_STRING XeImageFileName;
+
+#define XBL_XBE_BASE 0x00010000u
+#define XBL_XBE_SECTION_HEADER_SIZE 0x38u
+#define XBL_XBE_MAX_SECTIONS 64u
+#define XBL_XBE_FLAG_PRELOAD 0x2u
+#define XBL_XBE_FLAG_EXECUTABLE 0x4u
+#define XBL_CODECHECK_CHUNK 16384u
+#define XBL_CODECHECK_MAX_RUNS 24
+static unsigned char g_codeCheckBuffer[XBL_CODECHECK_CHUNK];
+
+static void xbl_HexBytes(char *out, const unsigned char *p, unsigned int n)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned int i;
+    for (i = 0; i < n; ++i) {
+        out[i * 2] = hex[p[i] >> 4];
+        out[i * 2 + 1] = hex[p[i] & 15];
+    }
+    out[n * 2] = '\0';
+}
+
+static void xbl_WriteCodeCheck(void)
+{
+    const unsigned char *hdr = (const unsigned char *)XBL_XBE_BASE;
+    unsigned int headerSize, sectionCount, sectionHeaders, thunkVa = 0, thunkBytes = 0;
+    unsigned int s, compared = 0, comparedBytes = 0, diffBytes = 0, expectedDiffBytes = 0, runs = 0;
+    char fileName[64];
+    char path[80];
+    const char *base;
+    HANDLE h;
+
+    if (hdr[0] != 'X' || hdr[1] != 'B' || hdr[2] != 'E' || hdr[3] != 'H') {
+        XBLog_WriteCritical("STEFX_HW_CODECHECK: skipped (no XBE header at base)");
+        return;
+    }
+    headerSize = *(const unsigned int *)(hdr + 0x108);
+    sectionCount = *(const unsigned int *)(hdr + 0x11C);
+    sectionHeaders = *(const unsigned int *)(hdr + 0x120);
+    if (sectionCount == 0 || sectionCount > XBL_XBE_MAX_SECTIONS ||
+        sectionHeaders < XBL_XBE_BASE ||
+        sectionHeaders + sectionCount * XBL_XBE_SECTION_HEADER_SIZE > XBL_XBE_BASE + headerSize) {
+        XBLog_WriteCriticalf("STEFX_HW_CODECHECK: skipped (bad section table count=%u at=0x%x)",
+            sectionCount, sectionHeaders);
+        return;
+    }
+
+    /* Kernel thunk table: the loader fills it in, so it always differs. */
+    {
+        const unsigned int encoded = *(const unsigned int *)(hdr + 0x158);
+        /* Retail key, debug key, and the plain value some loaders leave. */
+        const unsigned int keys[3] = { 0x5B6D40B6u, 0xEFB1F152u, 0u };
+        unsigned int k;
+        for (k = 0; k < 3 && !thunkVa; ++k) {
+            const unsigned int va = encoded ^ keys[k];
+            for (s = 0; s < sectionCount; ++s) {
+                const unsigned char *sh = (const unsigned char *)(sectionHeaders + s * XBL_XBE_SECTION_HEADER_SIZE);
+                const unsigned int sva = *(const unsigned int *)(sh + 4);
+                const unsigned int svs = *(const unsigned int *)(sh + 8);
+                if (va >= sva && va + 4 <= sva + svs) { thunkVa = va; break; }
+            }
+        }
+        if (thunkVa) {
+            const unsigned int *t = (const unsigned int *)thunkVa;
+            while (thunkBytes < 1024u * 4u && t[thunkBytes / 4]) thunkBytes += 4;
+            thunkBytes += 4;
+        }
+    }
+
+    /* The launched file: D: is the title's own folder. */
+    fileName[0] = '\0';
+    if (XeImageFileName.Buffer && XeImageFileName.Length &&
+        XeImageFileName.Length <= XeImageFileName.MaximumLength) {
+        unsigned int len = XeImageFileName.Length, i, start = 0;
+        char launched[160];
+        const unsigned int shown = len < sizeof(launched) - 1 ? len : sizeof(launched) - 1;
+        for (i = 0; i < len; ++i) {
+            if (XeImageFileName.Buffer[i] == '\\') start = i + 1;
+        }
+        if (len - start > 0 && len - start < sizeof(fileName)) {
+            memcpy(fileName, XeImageFileName.Buffer + start, len - start);
+            fileName[len - start] = '\0';
+        }
+        memcpy(launched, XeImageFileName.Buffer, shown);
+        launched[shown] = '\0';
+        XBLog_WriteCriticalf("STEFX_HW_CODECHECK: launched '%s'", launched);
+    }
+    base = fileName[0] ? fileName : "default.xbe";
+    _snprintf(path, sizeof(path) - 1, "D:\\%s", base);
+    path[sizeof(path) - 1] = '\0';
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        XBLog_WriteCriticalf("STEFX_HW_CODECHECK: skipped (cannot open %s err=%lu)", path, GetLastError());
+        return;
+    }
+
+    for (s = 0; s < sectionCount; ++s) {
+        const unsigned char *sh = (const unsigned char *)(sectionHeaders + s * XBL_XBE_SECTION_HEADER_SIZE);
+        const unsigned int flags = *(const unsigned int *)(sh + 0);
+        const unsigned int va = *(const unsigned int *)(sh + 4);
+        const unsigned int vs = *(const unsigned int *)(sh + 8);
+        const unsigned int ra = *(const unsigned int *)(sh + 12);
+        const unsigned int rs = *(const unsigned int *)(sh + 16);
+        const unsigned int nameVa = *(const unsigned int *)(sh + 20);
+        const char *name = (nameVa >= XBL_XBE_BASE && nameVa < XBL_XBE_BASE + headerSize) ? (const char *)nameVa : "?";
+        const unsigned int size = rs < vs ? rs : vs;
+        unsigned int done = 0, sectionDiff = 0;
+        int runOpen = 0;
+        unsigned int runStart = 0, runEnd = 0;
+
+        if ((flags & (XBL_XBE_FLAG_PRELOAD | XBL_XBE_FLAG_EXECUTABLE)) !=
+            (XBL_XBE_FLAG_PRELOAD | XBL_XBE_FLAG_EXECUTABLE) || size == 0) {
+            continue;
+        }
+        /* .data is marked executable but holds the game's live variables. */
+        if (!strcmp(name, ".data")) {
+            continue;
+        }
+        if (SetFilePointer(h, (LONG)ra, NULL, FILE_BEGIN) != ra) {
+            XBLog_WriteCriticalf("STEFX_HW_CODECHECK: seek failed section=%s", name);
+            continue;
+        }
+        while (done < size) {
+            const unsigned int want = (size - done) < XBL_CODECHECK_CHUNK ? (size - done) : XBL_CODECHECK_CHUNK;
+            DWORD got = 0;
+            unsigned int i;
+            if (!ReadFile(h, g_codeCheckBuffer, want, &got, NULL) || got != want) {
+                XBLog_WriteCriticalf("STEFX_HW_CODECHECK: read failed section=%s at=0x%x", name, done);
+                break;
+            }
+            for (i = 0; i < want; ++i) {
+                const unsigned int addr = va + done + i;
+                if (thunkVa && addr >= thunkVa && addr < thunkVa + thunkBytes) continue;
+                if (((const unsigned char *)addr)[0] != g_codeCheckBuffer[i]) {
+                    ++sectionDiff;
+                    if (runOpen && addr <= runEnd + 16) {
+                        runEnd = addr;
+                    } else {
+                        if (runOpen && runs < XBL_CODECHECK_MAX_RUNS) {
+                            ++runs;
+                            XBLog_WriteCriticalf("STEFX_HW_CODECHECK: diff section=%s va=0x%08x len=%u",
+                                name, runStart, runEnd - runStart + 1);
+                        }
+                        runOpen = 1;
+                        runStart = runEnd = addr;
+                        if (runs < XBL_CODECHECK_MAX_RUNS) {
+                            /* Show the first 16 bytes of this run, memory vs file. */
+                            char memHex[33], fileHex[33];
+                            const unsigned int n = (want - i) < 16 ? (want - i) : 16;
+                            xbl_HexBytes(memHex, (const unsigned char *)addr, n);
+                            xbl_HexBytes(fileHex, g_codeCheckBuffer + i, n);
+                            XBLog_WriteCriticalf("STEFX_HW_CODECHECK: bytes va=0x%08x mem=%s file=%s",
+                                addr, memHex, fileHex);
+                        }
+                    }
+                }
+            }
+            done += want;
+        }
+        if (runOpen && runs < XBL_CODECHECK_MAX_RUNS) {
+            ++runs;
+            XBLog_WriteCriticalf("STEFX_HW_CODECHECK: diff section=%s va=0x%08x len=%u",
+                name, runStart, runEnd - runStart + 1);
+        }
+        ++compared;
+        comparedBytes += size;
+        /* XPP (controller support) stores device pointers in its own
+           section at startup, so differences there are expected. */
+        if (!strcmp(name, "XPP")) expectedDiffBytes += sectionDiff;
+        else diffBytes += sectionDiff;
+    }
+    CloseHandle(h);
+    XBLog_WriteCriticalf("STEFX_HW_CODECHECK: file=%s sections=%u bytes=%u diffBytes=%u expectedDiffBytes=%u thunk=0x%x/%u %s",
+        path, compared, comparedBytes, diffBytes, expectedDiffBytes, thunkVa, thunkBytes,
+        diffBytes ? "CODE-MODIFIED" : "code-matches-file");
+}
+
 static void xbl_WriteLogStart(void)
 {
     XBL("=== " STEFX_XB_LOG_TITLE " ===\n");
     XBLog_WriteCritical(STEFX_RUNTIME_BUILD_ID_LITERAL);
+    if (g_fullLogSwitch) {
+        XBLog_WriteCritical("STEFX: full log switch found (" STEFX_XB_FULL_LOG_SWITCH "); writing every log line");
+    }
+    if (!g_hwInfoWritten) {
+        g_hwInfoWritten = 1;
+        xbl_WriteHardwareInfo();
+        xbl_WriteCodeCheck();
+    }
+}
+
+int XBLog_FullLogEnabled(void)
+{
+    return g_fullLogSwitch;
 }
 
 void XBLog_Init(void)
@@ -2597,6 +2906,16 @@ void XBLog_Init(void)
     g_hMirrorLogFile = INVALID_HANDLE_VALUE;
     g_mirrorLogPath = NULL;
     g_verboseLog = SP_XBOX_VERBOSE_RUNTIME_LOGS ? 1 : 0;
+    /*
+     * Tester switch: an ef_full_log.txt file in the game folder (D:) or on E:
+     * turns on every log line in a normal release build. Read-only check.
+     */
+    if (!g_verboseLog &&
+        (GetFileAttributesA("D:\\" STEFX_XB_FULL_LOG_SWITCH) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesA("E:\\" STEFX_XB_FULL_LOG_SWITCH) != INVALID_FILE_ATTRIBUTES)) {
+        g_verboseLog = 1;
+        g_fullLogSwitch = 1;
+    }
     g_fileLogBytes = 0;
     g_fileLogFlushBytes = 0;
     g_fileLogFlushWrites = 0;
@@ -3493,12 +3812,20 @@ void XBLog_Printf(const char *fmt, ...)
     va_list args;
     if (!g_verboseLog && !xbl_FormatMayBeCriticalCached(fmt)) return;
     va_start(args, fmt);
-    _vsnprintf(buf, sizeof(buf) - 1, fmt, args);
+    _vsnprintf(buf, sizeof(buf) - 2, fmt, args);
     va_end(args);
-    buf[sizeof(buf) - 1] = '\0';
+    buf[sizeof(buf) - 2] = '\0';
     if (g_memoryRingOnly) {
         XBLog_WriteRingMarker(buf);
         return;
+    }
+    if (g_fullLogSwitch) {
+        /* Many detail lines omit their newline; keep the full log readable. */
+        const size_t len = strlen(buf);
+        if (len && buf[len - 1] != '\n') {
+            buf[len] = '\n';
+            buf[len + 1] = '\0';
+        }
     }
     XBLog_PrintFilteredRecords(buf);
 }

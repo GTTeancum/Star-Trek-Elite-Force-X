@@ -35,6 +35,7 @@ void XBLog_WriteFpsProfile(const char *msg);
 void XBLog_WriteRingMarker(const char *msg);
 void XBLog_WriteRingMarkerf(const char *fmt, ...);
 const char *XBLog_GetPath(void);
+int XBLog_FullLogEnabled(void); /* ef_full_log.txt switch present */
 void XBPerf_BeginFrame(unsigned int realtimeMsec, int gameplayActive);
 void XBPerf_EndFrame(void);
 
