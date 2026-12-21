@@ -915,7 +915,11 @@ void Sys_Error( const char *error, ... ) {
         OutputDebugString(text);
 #endif
 #ifdef _XBOX
-        XBLF("JA: Sys_Error exit: %s", text);
+        // exit() would run the CRT's static destructors against a renderer
+        // that is already torn down, and there is nothing to return to on
+        // Xbox. Record the error and go back to the dashboard instead.
+        XBLog_WriteCriticalf("STEFX_FATAL: %s; returning to dashboard", text);
+        XLaunchNewImage( NULL, NULL );
 #endif
 
 #if 0 // UN-PORT

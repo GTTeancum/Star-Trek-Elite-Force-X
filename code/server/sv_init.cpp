@@ -440,6 +440,14 @@ Change the server to a new map, taking all connected
 clients along with it.
 ================
 */
+#ifdef _XBOX
+// Set once any level has been spawned since boot. Quitting to the menu shuts
+// the server down (svs.initialized is cleared), but the previous level's
+// collision map and models stay allocated until
+// the next spawn releases them.
+static qboolean s_svPriorLevelSpawned = qfalse;
+#endif
+
 void SV_SpawnServer( char *iServer, ForceReload_e eForceReload, qboolean bAllowScreenDissolve )
 {
 	int			i;
@@ -600,6 +608,17 @@ void SV_SpawnServer( char *iServer, ForceReload_e eForceReload, qboolean bAllowS
 #endif
 
 #ifdef _XBOX
+	if (!hadInitializedServer && s_svPriorLevelSpawned)
+	{
+		// Quitting to the menu ran SV_Shutdown, which frees the server's own
+		// per-level data but leaves the collision map and the level's models
+		// allocated. Release exactly those here. The rest of SV_ClearLastLevel
+		// resets menu, stream and UI state that is live at the menu.
+		XBLog_WriteCritical("STEFX_HW_BOOT: SV_SpawnServer releasing collision map and models left from before the menu");
+		R_ModelFree();
+		CM_Free();
+		XBLog_WriteCritical("STEFX_HW_BOOT: SV_SpawnServer menu leftovers released");
+	}
 	if (hadInitializedServer)
 	{
 #endif
@@ -634,6 +653,7 @@ void SV_SpawnServer( char *iServer, ForceReload_e eForceReload, qboolean bAllowS
 	{
 		XBLog_WriteCritical("STEFX_HW_BOOT: SV_SpawnServer cold boot skipped prior-level cleanup");
 	}
+	s_svPriorLevelSpawned = qtrue;
 #endif
 
 /*

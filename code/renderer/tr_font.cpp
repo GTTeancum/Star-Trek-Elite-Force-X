@@ -934,7 +934,14 @@ CFontInfo::CFontInfo(const char *_fontName)
 	}
 	else
 	{
+		// The point size decides whether RE_RegisterFont accepts the font, so a
+		// missing .fontdat must not leave it (or the glyphs) as stale heap data.
+		memset(mGlyphs, 0, sizeof(mGlyphs));
+		mPointSize = 0;
 		mHeight = 0;
+		mAscender = 0;
+		mDescender = 0;
+		mbRoundCalcs = false;
 		mShader = 0;
 	}
 

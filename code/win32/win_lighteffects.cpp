@@ -75,7 +75,8 @@ LightEffects::~LightEffects()
 		m_pSpecularMap->Release();
 	m_pSpecularMap = NULL;*/
 
-    if( glw_state->device )
+    // glw_state can already be gone when the CRT runs static destructors.
+    if( glw_state && glw_state->device )
 	{
         glw_state->device->DeleteVertexShader( m_dwVertexShaderLight );
 		glw_state->device->DeletePixelShader( m_dwPixelShaderLight );
